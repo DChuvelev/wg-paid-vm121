@@ -246,7 +246,7 @@ def _current_quantity_period_is_paid(
             BillingPayment.target_period_end.is_not(None),
             BillingPayment.target_period_start <= point,
             BillingPayment.target_period_end > point,
-        )
+        ).limit(1)
     ).scalar_one_or_none() is not None
 
 
