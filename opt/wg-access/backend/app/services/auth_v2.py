@@ -1546,6 +1546,38 @@ def issue_renewal_reminder_magic_link(
     return MagicLinkIssueResult(row=row, token=tok.raw)
 
 
+
+REFERRAL_LOGIN_TTL_SECONDS = 7 * 24 * 60 * 60
+
+
+def issue_referral_reminder_magic_link(
+    db: Session,
+    *,
+    user: User,
+    request_id: str | None = None,
+) -> MagicLinkIssueResult:
+    """Internal future-worker primitive. No delivery or commit here."""
+    from app.services.personal_mail import pilot_eligible, pilot_send_allowed
+
+    now = utcnow()
+    if not pilot_send_allowed(db) or not pilot_eligible(db, user_id=user.id, now=now):
+        raise AuthV2Error("referral reminder user is not eligible or sending is disabled")
+    tok = secret_token()
+    row = MagicLinkToken(
+        id=uuid.uuid4(), token_hash=tok.digest, email=normalize_email(user.email),
+        user_id=user.id, invite_id=None, purpose="referral_login",
+        expires_at=now + timedelta(seconds=REFERRAL_LOGIN_TTL_SECONDS),
+        consumed_at=None, created_at=now,
+    )
+    db.add(row)
+    db.flush()
+    record_audit_event(
+        db, event_type="referral.reminder.magic_link_issued", actor_kind="system",
+        actor_user_id=user.id, object_type="magic_link_token", object_id=str(row.id),
+        request_id=request_id_or_new(request_id), payload={},
+    )
+    return MagicLinkIssueResult(row=row, token=tok.raw)
+
 def _issue_session_for_user(
     db: Session,
     *,
@@ -1638,12 +1670,19 @@ def consume_magic_link(
     agent_wakeup_needed = False
     bulk_campaign_cleanup_id: uuid.UUID | None = None
 
-    if row.purpose in {"login", "renewal_login"}:
+    if row.purpose in {"login", "renewal_login", "referral_login"}:
         if row.user_id is None or row.invite_id is not None:
             raise MagicLinkRejected("invalid magic link")
         user = db.get(User, row.user_id)
         if user is None or user.email_verified_at is None or user.deletion_requested_at is not None:
             raise MagicLinkRejected("invalid magic link")
+        if row.purpose == "referral_login":
+            try:
+                current_email = normalize_email(user.email)
+            except InvalidIdentity as exc:
+                raise MagicLinkRejected("invalid magic link") from exc
+            if current_email != row.email:
+                raise MagicLinkRejected("invalid magic link")
         row.consumed_at = now
         result = _issue_session_for_user(
             db, user=user, now=now, session_ttl_seconds=session_ttl_seconds

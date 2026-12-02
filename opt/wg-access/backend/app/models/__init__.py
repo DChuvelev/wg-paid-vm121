@@ -26,7 +26,12 @@ from app.models.core import (
     ProvisioningJob,
 )
 
+from app.models.personal_mail import ReferralProgram, PersonalMailSuppression, PersonalMailOutbox
+
 __all__ = [
+    "ReferralProgram",
+    "PersonalMailSuppression",
+    "PersonalMailOutbox",
     "User",
     "AdminBroadcast",
     "AdminDiagnosticJob",
