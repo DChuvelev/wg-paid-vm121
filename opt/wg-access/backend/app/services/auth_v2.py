@@ -1555,12 +1555,22 @@ def issue_referral_reminder_magic_link(
     *,
     user: User,
     request_id: str | None = None,
+    canary_user_id: uuid.UUID | None = None,
 ) -> MagicLinkIssueResult:
-    """Internal future-worker primitive. No delivery or commit here."""
+    """Internal worker primitive. A scoped manual canary may issue while all flags are off. No delivery or commit."""
+    from app.models import ReferralProgram
     from app.services.personal_mail import pilot_eligible, pilot_send_allowed
 
     now = utcnow()
-    if not pilot_send_allowed(db) or not pilot_eligible(db, user_id=user.id, now=now):
+    if canary_user_id is None:
+        allowed = pilot_send_allowed(db)
+    else:
+        program = db.scalar(select(ReferralProgram).where(ReferralProgram.key == 1)
+                            .with_for_update().execution_options(populate_existing=True))
+        allowed = bool(program and not program.personal_send_enabled and not program.pilot_send_enabled
+                       and not program.new_awards_enabled and program.activated_at is None
+                       and canary_user_id == user.id)
+    if not allowed or not pilot_eligible(db, user_id=user.id, now=now):
         raise AuthV2Error("referral reminder user is not eligible or sending is disabled")
     tok = secret_token()
     row = MagicLinkToken(
@@ -1574,7 +1584,7 @@ def issue_referral_reminder_magic_link(
     record_audit_event(
         db, event_type="referral.reminder.magic_link_issued", actor_kind="system",
         actor_user_id=user.id, object_type="magic_link_token", object_id=str(row.id),
-        request_id=request_id_or_new(request_id), payload={},
+        request_id=request_id_or_new(request_id), payload={"canary": True} if canary_user_id is not None else {},
     )
     return MagicLinkIssueResult(row=row, token=tok.raw)
 
