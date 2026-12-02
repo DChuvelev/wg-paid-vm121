@@ -1,0 +1,243 @@
+"""Dormant Pilot outbox logic. No CLI, scheduler, or live transport binding.
+
+The caller must supply the transport and safe-landing URL builder. Do not bind
+real delivery before browser and policy acceptance. A separate host singleton
+shared with B7 is required when the production dispatcher is connected.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Callable
+from uuid import UUID, uuid4
+
+from sqlalchemy import func, select, text
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
+
+from app.models import AccessGrant, PersonalMailOutbox, Plan, ReferralProgram, User
+from app.services.auth_v2 import AuthV2Error, issue_referral_reminder_magic_link
+from app.services.domain_v2 import InvalidIdentity, normalize_email, record_audit_event, utcnow
+from app.services.personal_mail import pilot_dedupe_key, pilot_due, pilot_eligible
+
+MAX_PER_MINUTE = 10
+MAX_ENQUEUE = 100
+# PostgreSQL two-int advisory lock namespace, distinct from existing bigint
+# allocation locks. ONLY dispatcher singleton, not a lifecycle/row lock.
+WORKER_LOCK = (0x57474D4C, 1)
+
+
+def _enabled(db: Session) -> bool:
+    program = db.scalar(select(ReferralProgram).where(ReferralProgram.key == 1)
+                        .with_for_update().execution_options(populate_existing=True))
+    return bool(program and program.personal_send_enabled and program.pilot_send_enabled)
+
+
+def _audit(db: Session, row: PersonalMailOutbox, state: str) -> None:
+    record_audit_event(db, event_type=f'personal_mail.{state}', actor_kind='system',
+                       object_type='personal_mail', object_id=str(row.id),
+                       payload={'kind': row.kind, 'attempt_count': row.attempt_count})
+
+
+def enqueue_due_pilot(db: Session, *, now: datetime | None = None) -> int:
+    """Caller owns transaction. No tokens/SMTP. Bounded durable inserts."""
+    point = now or utcnow()
+    if not _enabled(db):
+        return 0
+    ids = db.scalars(select(User.id).where(
+        User.referrals_enabled.is_(True), User.deletion_requested_at.is_(None),
+        User.email_verified_at.is_not(None),
+        select(AccessGrant.id).join(Plan, Plan.id == AccessGrant.plan_id).where(
+            AccessGrant.user_id == User.id, AccessGrant.status == 'active',
+            AccessGrant.valid_from <= point,
+            (AccessGrant.valid_until.is_(None) | (AccessGrant.valid_until > point)),
+            Plan.code == 'trusted-pilot', Plan.active.is_(True),
+        ).exists(),
+    ).order_by(User.id)).all()
+    count = 0
+    for uid in ids:
+        if count >= MAX_ENQUEUE:
+            break
+        if not pilot_due(db, user_id=uid, now=point):
+            continue
+        rid = db.scalar(insert(PersonalMailOutbox).values(
+            id=uuid4(), kind='pilot_monthly', user_id=uid,
+            dedupe_key=pilot_dedupe_key(uid, point), state='queued',
+            not_before=point, context_json={},
+        ).on_conflict_do_nothing(index_elements=['dedupe_key']).returning(PersonalMailOutbox.id))
+        if rid is not None:
+            _audit(db, db.get(PersonalMailOutbox, rid), 'queued')
+            count += 1
+    return count
+
+
+@dataclass(frozen=True)
+class PilotClaim:
+    id: UUID
+    recipient: str = field(repr=False)
+    token: str = field(repr=False)
+
+
+def pilot_message(personal_url: str) -> tuple[str, str]:
+    """Pure template. Safe landing URL contract belongs to browser integration."""
+    return (
+        'Secret Studio — пригласите друга / Invite a friend',
+        'Здравствуйте!\n\nНаш сервис развивается благодаря вашим рекомендациям. '
+        'Если среди ваших знакомых есть те, кому он может быть полезен, '
+        'пригласите их через личный кабинет:\n\n' + personal_url +
+        '\n\nСсылка действует 7 дней и предназначена только для вас. '
+        'Если срок истёк, войдите в кабинет обычным способом. '
+        'Спасибо, что рекомендуете нас!\n\n'
+        '----------------------------------------\n\n'
+        'Hello!\n\nOur service grows through your recommendations. '
+        'If you know someone who might find it useful, invite them from your account:\n\n' +
+        personal_url + '\n\nThis link is valid for 7 days and is for you only. '
+        'If it expires, sign in as usual. Thank you for recommending us!\n'
+    )
+
+
+def _finish(db: Session, row: PersonalMailOutbox, state: str, now: datetime,
+            error: str | None = None) -> None:
+    row.state = state
+    row.completed_at = now
+    row.error_code = error
+    _audit(db, row, state)
+
+
+def _recover(engine: Engine) -> int:
+    # Only under the exclusive worker lock. Never replay a claim after a crash.
+    with Session(engine, autoflush=False) as db:
+        rows = db.scalars(select(PersonalMailOutbox).where(
+            PersonalMailOutbox.kind == 'pilot_monthly', PersonalMailOutbox.state == 'claimed',
+        ).order_by(PersonalMailOutbox.id).with_for_update()).all()
+        for row in rows:
+            _finish(db, row, 'uncertain', utcnow(), 'interrupted_or_unknown')
+        db.commit()
+        return len(rows)
+
+
+def _claim(engine: Engine, limit: int) -> tuple[str, PilotClaim | None]:
+    with Session(engine, autoflush=False) as db:
+        if not _enabled(db):
+            return 'disabled', None
+        now = utcnow()
+        used = db.scalar(select(func.count(PersonalMailOutbox.id)).where(
+            PersonalMailOutbox.claimed_at >= now - timedelta(seconds=60))) or 0
+        if used >= limit:
+            return 'rate_limited', None
+        row = db.scalar(select(PersonalMailOutbox).where(
+            PersonalMailOutbox.kind == 'pilot_monthly', PersonalMailOutbox.state == 'queued',
+            PersonalMailOutbox.not_before <= now,
+        ).order_by(PersonalMailOutbox.not_before, PersonalMailOutbox.id)
+          .limit(1).with_for_update(skip_locked=True))
+        if row is None:
+            return 'idle', None
+        if row.dedupe_key != pilot_dedupe_key(row.user_id, now):
+            _finish(db, row, 'suppressed', now, 'stale_month')
+            db.commit()
+            return 'suppressed', None
+        if not pilot_eligible(db, user_id=row.user_id, now=now):
+            _finish(db, row, 'suppressed', now, 'no_longer_eligible')
+            db.commit()
+            return 'suppressed', None
+        user = db.get(User, row.user_id)
+        try:
+            recipient = normalize_email(user.email)
+        except InvalidIdentity:
+            _finish(db, row, 'failed', now, 'invalid_recipient')
+            db.commit()
+            return 'failed', None
+        # Auth primitive repeats eligibility/flags. If a race invalidated it,
+        # discard this transaction, never send, reconsider on next invocation.
+        try:
+            link = issue_referral_reminder_magic_link(db, user=user)
+        except AuthV2Error:
+            db.rollback()
+            return 'eligibility_changed', None
+        row.state = 'claimed'
+        row.claimed_at = now
+        row.attempt_count += 1
+        row.token_id = link.row.id
+        row.error_code = None
+        _audit(db, row, 'claimed')
+        job = PilotClaim(row.id, recipient, link.token)
+        db.commit()  # Durable claim AND hashed token before transport.
+        return 'claimed', job
+
+
+def _settle(engine: Engine, claim: PilotClaim, *, accepted: bool) -> None:
+    with Session(engine, autoflush=False) as db:
+        row = db.scalar(select(PersonalMailOutbox).where(
+            PersonalMailOutbox.id == claim.id).with_for_update())
+        if row is None or row.state != 'claimed':
+            raise RuntimeError('personal mail claim changed')
+        _finish(db, row, 'accepted' if accepted else 'uncertain', utcnow(),
+                None if accepted else 'smtp_result_unknown')
+        db.commit()
+
+
+def run_pilot_batch(engine: Engine, *, deliver: Callable[[PilotClaim], None],
+                    transport_ready: Callable[[], bool], limit: int = MAX_PER_MINUTE) -> dict:
+    """Internal bounded runner. No default real transport; no automatic retry.
+
+    Return only sanitized counts/status. Any exception after committed claim and
+    transport invocation is uncertain, even if SMTP may not have received DATA.
+    A BaseException/kill leaves durable claim for next singleton to recover.
+    """
+    if type(limit) is not int or not 1 <= limit <= MAX_PER_MINUTE:
+        raise ValueError('personal mail cap must be 1..10')
+    stats = {'accepted': 0, 'uncertain': 0, 'suppressed': 0, 'failed': 0, 'recovered': 0, 'stop': 'limit'}
+    # Dedicated DB connection holds a session-level singleton lock, never an
+    # open transaction across transport. No global lifecycle lock is introduced.
+    with engine.connect() as conn:
+        params = {'ns': WORKER_LOCK[0], 'key': WORKER_LOCK[1]}
+        try:
+            locked = conn.execute(text('SELECT pg_try_advisory_lock(:ns,:key)'), params).scalar_one()
+            conn.commit()
+        except BaseException:
+            conn.invalidate()
+            raise
+        if not locked:
+            stats['stop'] = 'locked'
+            return stats
+        try:
+            stats['recovered'] = _recover(engine)
+            if stats['recovered']:
+                stats['stop'] = 'recovered_uncertain'
+                return stats
+            with Session(engine, autoflush=False) as db:
+                if not _enabled(db):
+                    stats['stop'] = 'disabled'
+                    return stats
+            for _ in range(limit):
+                if not transport_ready():
+                    stats['stop'] = 'transport_unavailable'
+                    break
+                state, claim = _claim(engine, limit)
+                if state in {'suppressed', 'failed'}:
+                    stats[state] += 1
+                    continue
+                if state != 'claimed':
+                    stats['stop'] = state
+                    break
+                try:
+                    deliver(claim)
+                except Exception:
+                    # No exception text or raw payload in DB/logs/results.
+                    _settle(engine, claim, accepted=False)
+                    stats['uncertain'] += 1
+                    stats['stop'] = 'smtp_uncertain'
+                    break
+                _settle(engine, claim, accepted=True)
+                stats['accepted'] += 1
+            return stats
+        finally:
+            try:
+                unlocked = conn.execute(text('SELECT pg_advisory_unlock(:ns,:key)'), params).scalar_one()
+                conn.commit()
+                if not unlocked:
+                    conn.invalidate()
+            except BaseException:
+                conn.invalidate()
+                raise
