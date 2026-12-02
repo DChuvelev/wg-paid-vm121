@@ -1,0 +1,12 @@
+[Unit]
+Description=Poll personal mail queue (program flags govern delivery)
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=5min
+AccuracySec=10s
+Persistent=false
+Unit=wg-access-personal-mail-dispatch.service
+
+[Install]
+WantedBy=timers.target
