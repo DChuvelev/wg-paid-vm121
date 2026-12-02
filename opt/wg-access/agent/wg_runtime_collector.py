@@ -291,7 +291,13 @@ def build_payload(text, previous, previous_sample_monotonic, now_monotonic):
     }
     elapsed = SAMPLE_INTERVAL_SECONDS
     if previous_sample_monotonic is not None:
-        elapsed = max(0.001, now_monotonic - previous_sample_monotonic)
+        gap = now_monotonic - previous_sample_monotonic
+        if 0 < gap <= 60:
+            elapsed = max(0.001, gap)
+        else:
+            # A stale baseline is not a continuous observation. Start a new
+            # measurement rather than sending an invalid interval or rates.
+            previous = {}
 
     rows = []
     next_previous = {}
@@ -370,6 +376,10 @@ def run_forever():
                 flush=True,
             )
         except Exception as exc:
+            # No accepted observation this cycle. Do not bridge the gap in
+            # traffic rates or activity coverage; retry from a fresh baseline.
+            previous = {}
+            previous_sample_monotonic = None
             print(f"runtime snapshot error: {exc}", flush=True)
         spent = time.monotonic() - started
         time.sleep(max(0.2, SAMPLE_INTERVAL_SECONDS - spent))
