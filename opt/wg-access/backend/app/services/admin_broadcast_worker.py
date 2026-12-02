@@ -6,15 +6,15 @@ claimed recipient after interrupted SMTP; unresolved outcomes are uncertain.
 from __future__ import annotations
 
 import os
-from datetime import timedelta
 from uuid import UUID
-from sqlalchemy import func, select
+from sqlalchemy import select
 
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, engine
 from app.models import AdminBroadcast, AdminBroadcastRecipient
 from app.services.admin_broadcast import recipient_counts, recipient_is_eligible
 from app.services.domain_v2 import record_audit_event, utcnow
 from app.services.mail_delivery import MailDeliveryError, deliver_admin_broadcast_email, smtp_delivery_status
+from app.services.queue_mail_budget import queue_dispatch_lock, recent_queue_claims
 
 MAX_PER_MINUTE = 10
 
@@ -70,8 +70,7 @@ def claim_next(limit: int):
             db.commit()
             return "finished", None
         now = utcnow()
-        used = int(db.scalar(select(func.count(AdminBroadcastRecipient.id)).where(
-            AdminBroadcastRecipient.claimed_at >= now - timedelta(seconds=60))) or 0)
+        used = recent_queue_claims(db, now)
         if used >= limit:
             return "rate_limited", None
         # Preflight before claiming. Never mark uncertain just because credentials
@@ -126,7 +125,7 @@ def settle(claim: tuple, accepted: bool) -> None:
         db.commit()
 
 
-def main() -> None:
+def _run() -> None:
     limit = rate_limit()
     orphaned = recover_orphan_claims()
     print(f"BROADCAST_ORPHAN_CLAIMS_UNCERTAIN={orphaned}")
@@ -149,6 +148,15 @@ def main() -> None:
             print(f"BROADCAST_WORKER_STOP={kind}")
             break
     print("RESULT=PASS_BROADCAST_WORKER_BOUNDED")
+
+
+def main() -> None:
+    with queue_dispatch_lock(engine) as locked:
+        if not locked:
+            print("BROADCAST_WORKER_STOP=locked")
+            print("RESULT=PASS_BROADCAST_WORKER_BOUNDED")
+            return
+        _run()
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 The caller must supply the transport and safe-landing URL builder. Do not bind
 real delivery before browser and policy acceptance. A separate host singleton
-shared with B7 is required when the production dispatcher is connected.
+shared with B7 is required; the CLI also holds the shared DB queue lock.
 """
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from typing import Callable
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select, text
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
@@ -20,6 +20,7 @@ from app.models import AccessGrant, PersonalMailOutbox, Plan, ReferralProgram, U
 from app.services.auth_v2 import AuthV2Error, issue_referral_reminder_magic_link
 from app.services.domain_v2 import InvalidIdentity, normalize_email, record_audit_event, utcnow
 from app.services.personal_mail import pilot_dedupe_key, pilot_due, pilot_eligible
+from app.services.queue_mail_budget import recent_queue_claims
 
 MAX_PER_MINUTE = 10
 MAX_ENQUEUE = 100
@@ -122,8 +123,7 @@ def _claim(engine: Engine, limit: int) -> tuple[str, PilotClaim | None]:
         if not _enabled(db):
             return 'disabled', None
         now = utcnow()
-        used = db.scalar(select(func.count(PersonalMailOutbox.id)).where(
-            PersonalMailOutbox.claimed_at >= now - timedelta(seconds=60))) or 0
+        used = recent_queue_claims(db, now)
         if used >= limit:
             return 'rate_limited', None
         row = db.scalar(select(PersonalMailOutbox).where(
