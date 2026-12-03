@@ -17,6 +17,7 @@ from app.models import (
     Plan,
     User,
 )
+from app.services.commercial_transaction import lock_commercial_lifecycle
 from app.services.domain_v2 import (
     ConfigurationRequestResult,
     create_configuration_request,
@@ -104,11 +105,13 @@ def _referral_eligibility(
     lock_account: bool,
     require_enabled: bool,
 ) -> ReferralEligibility:
+    if lock_account:
+        lock_commercial_lifecycle(db)
     point = now or utcnow()
 
     owner_query = select(User).where(User.id == user_id)
     if lock_account:
-        owner_query = owner_query.with_for_update()
+        owner_query = owner_query.with_for_update().execution_options(populate_existing=True)
     owner = db.execute(owner_query).scalar_one_or_none()
     if owner is None or owner.deletion_requested_at is not None:
         raise ReferralNotEligible("referral owner is unavailable")
@@ -117,7 +120,7 @@ def _referral_eligibility(
 
     account_query = select(BillingAccount).where(BillingAccount.user_id == user_id)
     if lock_account:
-        account_query = account_query.with_for_update()
+        account_query = account_query.with_for_update().execution_options(populate_existing=True)
     account = db.execute(account_query).scalar_one_or_none()
 
     if account is None:
@@ -178,6 +181,22 @@ def require_referral_eligible(
     )
 
 
+def active_referral_invite_predicates(*, user_id: uuid.UUID, now: datetime):
+    return (
+        Invite.created_by_kind == "user",
+        Invite.created_by_user_id == user_id,
+        Invite.revoked_at.is_(None),
+        Invite.used_count < Invite.max_uses,
+        (Invite.expires_at.is_(None) | (Invite.expires_at > now)),
+    )
+
+
+def active_referral_invite_count(db: Session, *, user_id: uuid.UUID, now: datetime) -> int:
+    return int(db.execute(select(func.count(Invite.id)).where(
+        *active_referral_invite_predicates(user_id=user_id, now=now)
+    )).scalar_one())
+
+
 def referral_capability(
     db: Session,
     *,
@@ -191,15 +210,7 @@ def referral_capability(
     limit = int(owner.referral_limit)
     if limit < 0:
         raise ReferralNotEligible("referral invite limit is invalid")
-    active_count = int(db.execute(
-        select(func.count(Invite.id)).where(
-            Invite.created_by_kind == "user",
-            Invite.created_by_user_id == owner.id,
-            Invite.revoked_at.is_(None),
-            Invite.used_count < Invite.max_uses,
-            (Invite.expires_at.is_(None) | (Invite.expires_at > point)),
-        )
-    ).scalar_one())
+    active_count = active_referral_invite_count(db, user_id=owner.id, now=point)
     remaining_count = None if limit == 0 else max(limit - active_count, 0)
     can_create = False
     if bool(owner.referrals_enabled) and (limit == 0 or active_count < limit):

@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
+from app.services.commercial_transaction import lock_commercial_lifecycle
 from app.config import settings
 from app.db.session import get_db
 from app.models import AccessGrant, ConnectionProfile, ConnectionSlot, Peer, PeerCredential, Plan, ProvisioningJob
@@ -256,8 +257,9 @@ def start_job(
     db: Session = Depends(get_db),
     _: None = Depends(check_agent_token),
 ):
+    lock_commercial_lifecycle(db)
     job = db.execute(
-        select(ProvisioningJob).where(ProvisioningJob.id == job_id).with_for_update()
+        select(ProvisioningJob).where(ProvisioningJob.id == job_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="job not found")
@@ -282,8 +284,9 @@ def complete_job(
     db: Session = Depends(get_db),
     _: None = Depends(check_agent_token),
 ):
+    lock_commercial_lifecycle(db)
     job = db.execute(
-        select(ProvisioningJob).where(ProvisioningJob.id == job_id).with_for_update()
+        select(ProvisioningJob).where(ProvisioningJob.id == job_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="job not found")
@@ -323,8 +326,9 @@ def fail_job(
     db: Session = Depends(get_db),
     _: None = Depends(check_agent_token),
 ):
+    lock_commercial_lifecycle(db)
     job = db.execute(
-        select(ProvisioningJob).where(ProvisioningJob.id == job_id).with_for_update()
+        select(ProvisioningJob).where(ProvisioningJob.id == job_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="job not found")

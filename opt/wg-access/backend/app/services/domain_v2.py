@@ -441,6 +441,24 @@ def prepare_profile_provisioning(
     raise ProtocolNotAllowed(profile.protocol)
 
 
+def terminalize_superseded_provision_jobs(db: Session, *, profile_ids: list[uuid.UUID], now: datetime, reason: str) -> int:
+    """Retirement wins over earlier provisioning intent in the same transaction."""
+    if not profile_ids:
+        return 0
+    jobs = db.execute(select(ProvisioningJob).where(
+        ProvisioningJob.connection_profile_id.in_(profile_ids),
+        ProvisioningJob.action == "provision_profile",
+        ProvisioningJob.status.in_(("pending", "running")),
+    ).order_by(ProvisioningJob.created_at, ProvisioningJob.id).with_for_update()).scalars().all()
+    for job in jobs:
+        job.status = "failed"
+        job.completed_at = now
+        job.next_attempt_at = None
+        job.last_error = reason
+    db.flush()
+    return len(jobs)
+
+
 def request_profile_disable(
     db: Session,
     *,
@@ -470,6 +488,8 @@ def request_profile_disable(
     if not profile.tunnel_ip:
         raise DomainV2Error("profile has no reserved tunnel IP")
 
+    terminalize_superseded_provision_jobs(db, profile_ids=[profile.id], now=utcnow(),
+                                        reason="superseded by profile disable")
     credential = current_profile_credential(db, profile_id=profile.id)
     profile.status = "disabling"
     profile.updated_at = utcnow()

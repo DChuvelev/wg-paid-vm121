@@ -9,7 +9,8 @@ from qrcode.image.svg import SvgPathImage
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import AccessGrant, ConnectionProfile, ConnectionSlot
+from app.services.commercial_transaction import lock_commercial_lifecycle
+from app.models import AccessGrant, ConnectionProfile, ConnectionSlot, User
 from app.services.credential_service import decrypt_profile_credential
 from app.services.domain_v2 import (
     DomainV2Error,
@@ -38,6 +39,14 @@ class ProfileUnavailable(ProfileSurfaceError):
 
 class ProfileNotReady(ProfileSurfaceError):
     pass
+
+
+def _lock_owned_user(db: Session, *, user) -> None:
+    lock_commercial_lifecycle(db)
+    # Authentication may have read the user before another transaction deleted it.
+    current = db.get(User, user.id, populate_existing=True)
+    if current is None or current.deletion_requested_at is not None:
+        raise ProfileUnavailable("user unavailable")
 
 
 def _owned_profile(
@@ -79,6 +88,7 @@ def create_owned_configuration(
     request_id: str | None,
     actor_kind: str = "user",
 ) -> ConfigurationRequestResult:
+    _lock_owned_user(db, user=user)
     try:
         result = create_configuration_request(
             db,
@@ -112,6 +122,7 @@ def create_owned_profile(
     label: str | None,
     request_id: str | None,
 ) -> ProfileRequestResult:
+    _lock_owned_user(db, user=user)
     try:
         result = create_profile_request(
             db,
@@ -144,6 +155,7 @@ def update_owned_configuration_label(
     label: str | None,
     request_id: str | None,
 ) -> ConnectionSlot:
+    _lock_owned_user(db, user=user)
     slot = db.execute(
         select(ConnectionSlot)
         .where(
@@ -188,6 +200,7 @@ def update_owned_profile_label(
     label: str | None,
     request_id: str | None,
 ) -> ConnectionProfile:
+    _lock_owned_user(db, user=user)
     profile = _owned_profile(db, user_id=user.id, profile_id=profile_id, for_update=True)
     update_owned_configuration_label(
         db,
@@ -272,6 +285,7 @@ def revoke_owned_profile(
     profile_id: uuid.UUID,
     request_id: str | None,
 ):
+    _lock_owned_user(db, user=user)
     _owned_profile(db, user_id=user.id, profile_id=profile_id, for_update=True)
     try:
         profile, job, created = request_profile_disable(db, profile_id=profile_id)
@@ -297,6 +311,7 @@ def reissue_owned_profile(
     profile_id: uuid.UUID,
     request_id: str | None,
 ):
+    _lock_owned_user(db, user=user)
     profile = _owned_profile(db, user_id=user.id, profile_id=profile_id, for_update=True)
     if profile.protocol not in {"wireguard", "amneziawg"}:
         raise ProfileSurfaceError("unsupported protocol")

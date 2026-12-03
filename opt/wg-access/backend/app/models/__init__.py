@@ -28,7 +28,12 @@ from app.models.core import (
 
 from app.models.personal_mail import ReferralProgram, PersonalMailSuppression, PersonalMailOutbox
 
+from app.models.referral_ledger import ReferralAttribution, ReferralMonthGrant, ReferralMonthConsumption
+
 __all__ = [
+    "ReferralAttribution",
+    "ReferralMonthGrant",
+    "ReferralMonthConsumption",
     "ReferralProgram",
     "PersonalMailSuppression",
     "PersonalMailOutbox",

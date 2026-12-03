@@ -7,6 +7,8 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.services.commercial_transaction import lock_commercial_lifecycle
+from app.models import User
 from app.models import ConnectionSlot
 from app.services.domain_v2 import record_audit_event, utcnow
 
@@ -52,6 +54,10 @@ def set_owned_configuration_routing(
     selector: int | None,
     request_id: str | None,
 ) -> ConnectionSlot:
+    lock_commercial_lifecycle(db)
+    current_user = db.get(User, user.id, populate_existing=True)
+    if current_user is None or current_user.deletion_requested_at is not None:
+        raise ConfigurationRoutingUnavailable("configuration unavailable")
     slot = db.execute(
         select(ConnectionSlot)
         .where(

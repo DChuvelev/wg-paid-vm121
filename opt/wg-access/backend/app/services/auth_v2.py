@@ -21,7 +21,10 @@ from app.models import (
     Plan,
     User,
 )
+from app.services.commercial_transaction import lock_commercial_lifecycle
+from app.services.referral_ledger import mark_eligible_invite, attach_original_registration
 from app.services.commercial import (
+    active_referral_invite_count,
     CommercialRegistrationRejected,
     ReferralNotEligible,
     active_offer_for_plan,
@@ -170,6 +173,8 @@ def issue_invite(
     created_by_label: str | None = None,
     request_id: str | None = None,
 ) -> InviteIssueResult:
+    if str(created_by_kind or "").strip().casefold() == "user":
+        lock_commercial_lifecycle(db)
     normalized = normalize_email(intended_email) if intended_email else None
     if ttl_seconds < 60:
         raise AuthV2Error("invite ttl is too short")
@@ -219,15 +224,7 @@ def issue_invite(
         if wireguard_profile_limit is not None and int(wireguard_profile_limit) != int(offer.base_slot_quantity):
             raise AuthV2Error("commercial referral configuration limit is fixed")
         wg_limit = int(offer.base_slot_quantity)
-        active_count = int(db.execute(
-            select(func.count(Invite.id)).where(
-                Invite.created_by_kind == "user",
-                Invite.created_by_user_id == issuer.id,
-                Invite.revoked_at.is_(None),
-                Invite.used_count < Invite.max_uses,
-                (Invite.expires_at.is_(None) | (Invite.expires_at > now)),
-            )
-        ).scalar_one())
+        active_count = active_referral_invite_count(db, user_id=issuer.id, now=now)
         referral_limit = int(eligibility.owner.referral_limit)
         if referral_limit < 0:
             raise AuthV2Error("referral invite limit is invalid")
@@ -292,6 +289,9 @@ def issue_invite(
     )
     db.add(row)
     db.flush()
+    if issuer_kind == "user" and eligibility.account is not None and eligibility.offer.code == "commercial-rub-v1":
+        mark_eligible_invite(db, invite_id=row.id, inviter_user_id=issuer.id,
+                             inviter_account_id=eligibility.account.id, issued_at=now)
     record_audit_event(
         db,
         event_type="auth.invite.issued",
@@ -426,6 +426,7 @@ def revoke_bulk_invite_campaign(
     campaign_id: uuid.UUID,
     request_id: str | None = None,
 ) -> BulkInviteCampaign:
+    lock_commercial_lifecycle(db)
     row = db.execute(
         select(BulkInviteCampaign).where(BulkInviteCampaign.id == campaign_id).with_for_update()
     ).scalar_one_or_none()
@@ -524,6 +525,23 @@ def latest_registration_token(db: Session, *, invite_id: uuid.UUID) -> MagicLink
     return _latest_registration_token(db, invite_id=invite_id, lock=False)
 
 
+def _lock_registration_invite_before_token(db: Session, *, digest: str) -> None:
+    # Issue/resend/revoke already lock Invite before registration tokens.
+    # Token identity and invite association are immutable; validate current
+    # eligibility again after locking the token in the caller.
+    identity = db.execute(select(Invite.id, Invite.bulk_campaign_id)
+        .join(MagicLinkToken, MagicLinkToken.invite_id == Invite.id)
+        .where(MagicLinkToken.token_hash == digest, MagicLinkToken.purpose == "registration")
+    ).one_or_none()
+    if identity is not None:
+        invite_id, campaign_id = identity
+        if campaign_id is not None:
+            db.execute(select(BulkInviteCampaign).where(BulkInviteCampaign.id == campaign_id)
+                       .with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
+        db.execute(select(Invite).where(Invite.id == invite_id)
+                   .with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
+
+
 def inspect_expired_registration_magic_link(
     db: Session,
     *,
@@ -537,7 +555,8 @@ def inspect_expired_registration_magic_link(
     digest = _sha256_text(str(token or ""))
     query = select(MagicLinkToken).where(MagicLinkToken.token_hash == digest)
     if lock:
-        query = query.with_for_update()
+        _lock_registration_invite_before_token(db, digest=digest)
+        query = query.with_for_update().execution_options(populate_existing=True)
     row = db.execute(query).scalar_one_or_none()
     if (
         row is None
@@ -698,6 +717,7 @@ def terminalize_terminal_bulk_campaign_children(
     request_id: str | None = None,
     reason: str | None = None,
 ) -> BulkInviteChildCleanupResult:
+    lock_commercial_lifecycle(db)
     point = now or utcnow()
     campaign = db.get(BulkInviteCampaign, campaign_id)
     if campaign is None:
@@ -958,6 +978,8 @@ def request_invite_registration(
     ttl_seconds: int,
     request_id: str | None = None,
 ) -> MagicLinkIssueResult:
+    # Token issuance has the existing synchronous transport contract.
+    # It does not create attribution or Commercial entitlement.
     if ttl_seconds < 60:
         raise AuthV2Error("magic-link ttl is too short")
     invite = _invite_by_token(db, token=token, lock=True)
@@ -1271,6 +1293,7 @@ def admin_reissue_transferable_invite_token(
     invite_id: uuid.UUID,
     request_id: str | None = None,
 ) -> tuple[Invite, str]:
+    lock_commercial_lifecycle(db)
     now = utcnow()
     invite = db.execute(
         select(Invite).where(Invite.id == invite_id).with_for_update()
@@ -1351,6 +1374,7 @@ def user_revoke_referral_invite(
     invite_id: uuid.UUID,
     request_id: str | None = None,
 ) -> Invite:
+    lock_commercial_lifecycle(db)
     now = utcnow()
     invite = db.execute(
         select(Invite).where(Invite.id == invite_id).with_for_update()
@@ -1666,12 +1690,14 @@ def consume_magic_link(
     wg_node_id: str,
     request_id: str | None = None,
 ) -> SessionIssueResult:
+    lock_commercial_lifecycle(db)
     if session_ttl_seconds < 60:
         raise AuthV2Error("session ttl is too short")
     digest = _sha256_text(str(token or ""))
     now = utcnow()
+    _lock_registration_invite_before_token(db, digest=digest)
     row = db.execute(
-        select(MagicLinkToken).where(MagicLinkToken.token_hash == digest).with_for_update()
+        select(MagicLinkToken).where(MagicLinkToken.token_hash == digest).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if row is None or row.consumed_at is not None or row.expires_at <= now:
         raise MagicLinkRejected("invalid magic link")
@@ -1760,6 +1786,9 @@ def consume_magic_link(
                 except CommercialRegistrationRejected as exc:
                     raise MagicLinkRejected("invalid magic link") from exc
                 grant = trial.grant
+                if invite.created_by_kind == "user" and invite.bulk_campaign_id is None and offer.code == "commercial-rub-v1":
+                    attach_original_registration(db, invite_id=invite.id, invitee_user_id=user.id,
+                        invitee_account_id=trial.account.id, redemption_id=redemption.id, registered_at=now)
                 effective_wg_limit = int(trial.account.slot_quantity)
                 if any(
                     any(configuration.created_jobs.values())

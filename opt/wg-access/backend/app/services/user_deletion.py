@@ -7,6 +7,7 @@ from uuid import UUID
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.services.commercial_transaction import lock_commercial_lifecycle
 from app.models import (
     AccessGrant,
     AuthSession,
@@ -70,7 +71,7 @@ def _profiles_not_fully_disabled(db: Session, *, user_id: UUID) -> list[Connecti
 
 def _commercial_account_for_user(db: Session, *, user_id: UUID) -> BillingAccount | None:
     return db.execute(
-        select(BillingAccount).where(BillingAccount.user_id == user_id).with_for_update()
+        select(BillingAccount).where(BillingAccount.user_id == user_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
 
 
@@ -90,7 +91,7 @@ def _expire_commercial_access_for_deletion(db: Session, *, user_id: UUID, now) -
             Invite.created_by_user_id == user_id,
             Invite.revoked_at.is_(None),
         )
-        .with_for_update()
+        .with_for_update().execution_options(populate_existing=True)
     ).scalars().all()
     for invite in referrals:
         invite.revoked_at = now
@@ -130,7 +131,8 @@ def finalize_user_deletion_if_ready(
     user_id: UUID,
     request_id: str | None = None,
 ) -> bool:
-    user = db.execute(select(User).where(User.id == user_id).with_for_update()).scalar_one_or_none()
+    lock_commercial_lifecycle(db)
+    user = db.execute(select(User).where(User.id == user_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if user is None:
         return True
     if user.deletion_requested_at is None:
@@ -162,7 +164,8 @@ def request_admin_user_deletion(
     user_id: UUID,
     request_id: str | None,
 ) -> UserDeletionResult:
-    user = db.execute(select(User).where(User.id == user_id).with_for_update()).scalar_one_or_none()
+    lock_commercial_lifecycle(db)
+    user = db.execute(select(User).where(User.id == user_id).with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
     if user is None:
         raise UserDeletionError("user not found")
 
@@ -174,14 +177,14 @@ def request_admin_user_deletion(
     _expire_commercial_access_for_deletion(db, user_id=user.id, now=now)
 
     sessions = db.execute(
-        select(AuthSession).where(AuthSession.user_id == user.id).with_for_update()
+        select(AuthSession).where(AuthSession.user_id == user.id).with_for_update().execution_options(populate_existing=True)
     ).scalars().all()
     for session in sessions:
         if session.revoked_at is None:
             session.revoked_at = now
 
     grants = db.execute(
-        select(AccessGrant).where(AccessGrant.user_id == user.id).with_for_update()
+        select(AccessGrant).where(AccessGrant.user_id == user.id).with_for_update().execution_options(populate_existing=True)
     ).scalars().all()
     for grant in grants:
         if grant.status != "revoked":
@@ -194,7 +197,7 @@ def request_admin_user_deletion(
             or_(MagicLinkToken.user_id == user.id, MagicLinkToken.email == user.email),
             MagicLinkToken.consumed_at.is_(None),
         )
-        .with_for_update()
+        .with_for_update().execution_options(populate_existing=True)
     ).scalars().all()
     for token in tokens:
         token.consumed_at = now
@@ -203,7 +206,7 @@ def request_admin_user_deletion(
         select(ConnectionProfile)
         .where(ConnectionProfile.user_id == user.id)
         .order_by(ConnectionProfile.created_at.asc())
-        .with_for_update()
+        .with_for_update().execution_options(populate_existing=True)
     ).scalars().all()
 
     jobs_created = 0
@@ -219,7 +222,7 @@ def request_admin_user_deletion(
                     PeerCredential.connection_profile_id == profile.id,
                     PeerCredential.revoked_at.is_(None),
                 )
-                .with_for_update()
+                .with_for_update().execution_options(populate_existing=True)
             ).scalars().all()
             for credential in credentials:
                 credential.revoked_at = now

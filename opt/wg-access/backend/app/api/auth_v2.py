@@ -15,6 +15,7 @@ from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.orm import Session
 
+from app.services.commercial_transaction import lock_commercial_lifecycle
 from app.config import settings
 from app.services.admin_auth import AdminAuthorizationUnavailable, admin_token_matches, load_admin_token
 from app.agent_trigger import trigger_wg_access_agent_best_effort
@@ -693,6 +694,7 @@ def admin_review_access(
     request: Request,
     db: Session = Depends(get_db),
 ):
+    lock_commercial_lifecycle(db)
     now = utcnow()
     req = _request_id(request)
     try:
@@ -899,6 +901,7 @@ def admin_review_access_reset(
     Runtime retirement uses the normal Domain V2 disable lifecycle and therefore
     may require repeated calls until both protocol siblings acknowledge disable.
     """
+    lock_commercial_lifecycle(db)
     now = utcnow()
     req = _request_id(request)
     agent_wakeup_needed = False
@@ -3816,6 +3819,7 @@ def admin_update_invite_wireguard_limit(
     request: Request,
     db: Session = Depends(get_db),
 ):
+    lock_commercial_lifecycle(db)
     invite = db.execute(
         select(Invite).where(Invite.id == invite_id).with_for_update()
     ).scalar_one_or_none()
@@ -3913,6 +3917,7 @@ def admin_revoke_invite(
     request: Request,
     db: Session = Depends(get_db),
 ):
+    lock_commercial_lifecycle(db)
     invite = db.execute(
         select(Invite).where(Invite.id == invite_id).with_for_update()
     ).scalar_one_or_none()
@@ -4386,6 +4391,7 @@ def admin_update_user_metadata(
     request: Request,
     db: Session = Depends(get_db),
 ):
+    lock_commercial_lifecycle(db)
     user = db.execute(
         select(User).where(User.id == user_id).with_for_update()
     ).scalar_one_or_none()
@@ -4423,6 +4429,7 @@ def admin_update_user_referral_policy(
     request: Request,
     db: Session = Depends(get_db),
 ):
+    lock_commercial_lifecycle(db)
     user = db.execute(
         select(User).where(User.id == user_id).with_for_update()
     ).scalar_one_or_none()
@@ -4504,6 +4511,7 @@ def admin_set_protocol_limit(
 ):
     # Compatibility route name retained until the Admin UI is converted to one
     # configuration limit. Both stored protocol rows are always updated together.
+    lock_commercial_lifecycle(db)
     if protocol not in {"wireguard", "amneziawg"}:
         raise HTTPException(status_code=400, detail="unsupported protocol")
     grant = db.execute(

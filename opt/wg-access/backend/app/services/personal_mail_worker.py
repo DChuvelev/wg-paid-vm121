@@ -16,6 +16,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from app.services.commercial_transaction import lock_commercial_lifecycle
 from app.models import AccessGrant, PersonalMailOutbox, Plan, ReferralProgram, User
 from app.services.auth_v2 import AuthV2Error, issue_referral_reminder_magic_link
 from app.services.domain_v2 import InvalidIdentity, normalize_email, record_audit_event, utcnow
@@ -30,6 +31,7 @@ WORKER_LOCK = (0x57474D4C, 1)
 
 
 def _enabled(db: Session) -> bool:
+    lock_commercial_lifecycle(db)
     program = db.scalar(select(ReferralProgram).where(ReferralProgram.key == 1)
                         .with_for_update().execution_options(populate_existing=True))
     return bool(program and program.personal_send_enabled and program.pilot_send_enabled)

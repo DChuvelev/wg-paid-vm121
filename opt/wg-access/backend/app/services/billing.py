@@ -23,6 +23,9 @@ from app.models import (
     ConnectionSlot,
     User,
 )
+from app.services.commercial_transaction import lock_commercial_lifecycle, require_commercial_lifecycle_lock
+from app.services.referral_ledger import activation_cutoff, record_qualified_grant
+from app.models import Invite, InviteRedemption, ReferralAttribution, Plan
 from app.services.domain_v2 import (
     ConfigurationRequestResult,
     DomainV2Error,
@@ -109,18 +112,22 @@ def _commercial_account_for_user(
 ) -> tuple[BillingAccount, BillingOffer, AccessGrant]:
     query = select(BillingAccount).where(BillingAccount.user_id == user.id)
     if for_update:
-        query = query.with_for_update()
+        lock_commercial_lifecycle(db)
+        query = query.with_for_update().execution_options(populate_existing=True)
     account = db.execute(query).scalar_one_or_none()
     if account is None:
         raise BillingUnavailable("commercial account is unavailable")
     offer = db.get(BillingOffer, account.offer_id)
     if offer is None or not offer.active:
         raise BillingUnavailable("commercial offer is unavailable")
-    grant = db.execute(
-        select(AccessGrant).where(AccessGrant.id == account.access_grant_id).with_for_update()
-    ).scalar_one_or_none()
+    grant_query = select(AccessGrant).where(AccessGrant.id == account.access_grant_id)
+    if for_update:
+        grant_query = grant_query.with_for_update().execution_options(populate_existing=True)
+    grant = db.execute(grant_query).scalar_one_or_none()
     if grant is None or grant.user_id != user.id or grant.plan_id != offer.plan_id:
         raise BillingConflict("commercial entitlement linkage is invalid")
+    if for_update:
+        db.refresh(user)
     if user.deletion_requested_at is not None:
         raise BillingConflict("user deletion is in progress")
     return account, offer, grant
@@ -676,8 +683,9 @@ def bind_provider_create_response(
     provider: dict,
     now: datetime | None = None,
 ) -> BillingPayment:
+    lock_commercial_lifecycle(db)
     payment = db.execute(
-        select(BillingPayment).where(BillingPayment.id == payment_id).with_for_update()
+        select(BillingPayment).where(BillingPayment.id == payment_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if payment is None:
         raise BillingUnavailable("billing payment is unavailable")
@@ -837,18 +845,15 @@ def _scheduled_retirement_rows(
     db: Session,
     *,
     account: BillingAccount,
+    for_update: bool = True,
 ) -> list[BillingScheduledRetirement]:
-    return list(
-        db.execute(
-            select(BillingScheduledRetirement)
-            .where(BillingScheduledRetirement.billing_account_id == account.id)
-            .order_by(
-                BillingScheduledRetirement.created_at.asc(),
-                BillingScheduledRetirement.id.asc(),
-            )
-            .with_for_update()
-        ).scalars().all()
-    )
+    query = select(BillingScheduledRetirement).where(
+        BillingScheduledRetirement.billing_account_id == account.id
+    ).order_by(BillingScheduledRetirement.created_at.asc(), BillingScheduledRetirement.id.asc())
+    if for_update:
+        require_commercial_lifecycle_lock(db)
+        query = query.with_for_update().execution_options(populate_existing=True)
+    return list(db.execute(query).scalars().all())
 
 
 def scheduled_retirement_configuration_ids(
@@ -856,7 +861,7 @@ def scheduled_retirement_configuration_ids(
     *,
     account: BillingAccount,
 ) -> list[uuid.UUID]:
-    return [row.connection_slot_id for row in _scheduled_retirement_rows(db, account=account)]
+    return [row.connection_slot_id for row in _scheduled_retirement_rows(db, account=account, for_update=False)]
 
 
 def _replace_scheduled_retirements(
@@ -976,7 +981,7 @@ def _apply_succeeded_payment(
     if offer is None or not offer.active:
         raise BillingUnavailable("commercial offer is unavailable")
     user = db.execute(
-        select(User).where(User.id == account.user_id).with_for_update()
+        select(User).where(User.id == account.user_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if user is None or user.deletion_requested_at is not None:
         raise BillingConflict("commercial user is unavailable")
@@ -1215,8 +1220,9 @@ def reconcile_payment(
     confirmation = provider.get("confirmation") or {}
     confirmation_url = str(confirmation.get("confirmation_url") or "").strip() or None
 
+    lock_commercial_lifecycle(db)
     payment = db.execute(
-        select(BillingPayment).where(BillingPayment.id == payment_id).with_for_update()
+        select(BillingPayment).where(BillingPayment.id == payment_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if payment is None:
         raise BillingUnavailable("billing payment is unavailable")
@@ -1237,7 +1243,7 @@ def reconcile_payment(
         account = db.execute(
             select(BillingAccount)
             .where(BillingAccount.id == payment.billing_account_id)
-            .with_for_update()
+            .with_for_update().execution_options(populate_existing=True)
         ).scalar_one_or_none()
     _verify_provider_object(
         payment=payment,
@@ -1314,6 +1320,7 @@ def reconcile_payment(
         },
     )
     db.flush()
+    _maybe_grant_referral_month(db, payment=payment, account=account, provider=provider, point=point)
     return ReconcileResult(payment=payment, state_changed=True, configuration=configuration)
 
 
@@ -1327,6 +1334,123 @@ def _live_receipt_contract(calculation: dict[str, object]) -> bool:
         and str(contract.get("provider_mode") or "") == "live"
         and int(contract.get("vat_code") or 0) == 1
     )
+
+
+def _referral_payment_shape(payment: BillingPayment, offer: BillingOffer) -> str:
+    """Classify frozen, already-applied payment. Unknown history fails closed.
+
+    This is not a provider validator and must not be used to mint grants alone.
+    """
+    calc = payment.calculation_json
+    try:
+        if (payment.provider != 'yookassa' or payment.currency != offer.currency
+                or not payment.provider_payment_id or not isinstance(calc, dict)
+                or calc.get('version') != 1 or not _live_receipt_contract(calc)):
+            return 'unknown'
+        lines = calc.get('lines')
+        if not isinstance(lines, list) or not lines or any(not isinstance(line, dict) for line in lines):
+            return 'unknown'
+        if any(type(line.get('amount_kopeks')) is not int or line['amount_kopeks'] <= 0 for line in lines):
+            return 'unknown'
+        if sum(line['amount_kopeks'] for line in lines) != payment.amount_kopeks:
+            return 'unknown'
+        kinds = [line.get('kind') for line in lines]
+        if any(kind not in ('next_period','reactivation_period','current_proration','next_period_top_up') for kind in kinds):
+            return 'unknown'
+        full = [line for line in lines if line['kind'] in ('next_period','reactivation_period')]
+        if not full:
+            return 'partial' if calc.get('action') in ('add_now','top_up_next') else 'unknown'
+        if len(full) != 1 or calc.get('action') != 'renew' or payment.kind not in ('initial','manual_renewal'):
+            return 'unknown'
+        line = full[0]
+        q = line.get('quantity_after')
+        if type(q) is not int or q != payment.quantity_after or q != calc.get('target_quantity'):
+            return 'unknown'
+        if line['amount_kopeks'] != _monthly_amount_kopeks(offer,q) or len(lines) > 2:
+            return 'unknown'
+        if len(lines) == 2 and (line['kind'] != 'next_period' or kinds.count('current_proration') != 1):
+            return 'unknown'
+        start,end = payment.target_period_start,payment.target_period_end
+        if start is None or end != add_calendar_month(start):
+            return 'unknown'
+        if line['kind']=='next_period':
+            if _parse_calc_datetime(line.get('period_start'),field='period_start') != start or _parse_calc_datetime(line.get('period_end'),field='period_end') != end:
+                return 'unknown'
+        elif line.get('period_start') is not None or line.get('period_end') is not None or payment.succeeded_at != start:
+            return 'unknown'
+        return 'full'
+    except (BillingError, TypeError, ValueError, OverflowError, KeyError):
+        return 'unknown'
+
+
+def _maybe_grant_referral_month(db: Session, *, payment: BillingPayment, account: BillingAccount,
+                                provider: dict, point: datetime) -> None:
+    """Only called after existing authoritative successful payment application.
+
+    L2B rehearsal candidate: launch/pause and full lifecycle caller coverage
+    remain release gates. No commit, network, entitlement or fiscal mutations.
+    """
+    require_commercial_lifecycle_lock(db)
+    cutoff = activation_cutoff(db)
+    if cutoff is None or payment.succeeded_at is None or payment.succeeded_at < cutoff or point < cutoff:
+        return
+    marker = db.execute(select(ReferralAttribution).where(
+        ReferralAttribution.invitee_account_id == account.id)).scalar_one_or_none()
+    if marker is None:
+        return
+    def excluded(reason: str):
+        record_audit_event(db,event_type='billing.referral_month.excluded',actor_kind='system',
+                           object_type='billing_payment',object_id=str(payment.id),payload={'reason':reason})
+    if (marker.invitee_user_id != account.user_id or marker.registered_at is None
+            or marker.issued_at < cutoff or marker.registered_at < cutoff
+            or payment.succeeded_at < marker.registered_at or payment.succeeded_at > point):
+        excluded('lineage_or_time');return
+    if provider.get('test') is not False or settings.yookassa_expected_test or provider.get('status') != 'succeeded':
+        excluded('provider_mode');return
+    if payment.status != 'succeeded' or payment.billing_account_id != account.id:
+        excluded('payment_state');return
+    offer = db.get(BillingOffer,account.offer_id,populate_existing=True)
+    if offer is None or offer.code != 'commercial-rub-v1':
+        excluded('offer');return
+    shape = _referral_payment_shape(payment,offer)
+    if shape != 'full':
+        if shape == 'unknown': excluded('unknown_current_payment_shape')
+        return
+    # Do not use scalar_one on multiple historical successes. No historical
+    # backfill; unrecognized historic payment conservatively blocks award.
+    for previous in db.scalars(select(BillingPayment).where(
+            BillingPayment.billing_account_id==account.id,
+            BillingPayment.id!=payment.id,BillingPayment.status=='succeeded')):
+        prior_shape = _referral_payment_shape(previous,offer)
+        if prior_shape != 'partial':
+            if prior_shape=='unknown': excluded('unknown_historical_payment_shape')
+            return
+    invite = db.get(Invite, marker.invite_id,populate_existing=True)
+    redemption = db.get(InviteRedemption, marker.redemption_id,populate_existing=True)
+    invitee = db.get(User,account.user_id,populate_existing=True)
+    inviter = db.get(User,marker.inviter_user_id,populate_existing=True)
+    owner_account = db.get(BillingAccount,marker.inviter_account_id,populate_existing=True)
+    own_grant = db.get(AccessGrant,account.access_grant_id,populate_existing=True)
+    if (invite is None or redemption is None or invitee is None or inviter is None or owner_account is None
+            or invitee.deletion_requested_at is not None or inviter.deletion_requested_at is not None
+            or inviter.id == invitee.id or owner_account.user_id != inviter.id or owner_account.offer_id != offer.id
+            or invite.created_by_kind != 'user' or invite.created_by_user_id != inviter.id or invite.bulk_campaign_id is not None
+            or invite.created_at != marker.issued_at or invite.plan_id != offer.plan_id or invite.used_count != 1
+            or redemption.invite_id != invite.id or redemption.user_id != invitee.id or redemption.redeemed_at != marker.registered_at
+            or own_grant is None or own_grant.user_id != invitee.id or own_grant.plan_id != offer.plan_id
+            or own_grant.source_type != 'commercial_trial' or own_grant.source_ref != str(invite.id)):
+        excluded('original_registration_or_identity');return
+    owner_grant=db.get(AccessGrant,owner_account.access_grant_id,populate_existing=True)
+    if owner_grant is None or owner_grant.user_id!=inviter.id or owner_grant.plan_id!=offer.plan_id:
+        excluded('inviter_account_linkage');return
+    if db.scalar(select(AccessGrant.id).join(Plan,Plan.id==AccessGrant.plan_id).where(
+            AccessGrant.user_id.in_([inviter.id,invitee.id]),Plan.code=='yookassa-review').limit(1)) is not None:
+        excluded('review_identity');return
+    grant = record_qualified_grant(db,invite_id=marker.invite_id,invitee_user_id=invitee.id,
+        invitee_account_id=account.id,qualifying_payment_id=payment.id,captured_at=payment.succeeded_at,earned_at=point)
+    if grant is not None:
+        record_audit_event(db,event_type='billing.referral_month.granted',actor_kind='system',
+            actor_user_id=inviter.id,object_type='referral_month_grant',object_id=str(grant.id),payload={})
 
 
 def settle_due_prepayment_receipts(
@@ -1434,6 +1558,7 @@ def apply_due_quantity_transitions(
     *,
     now: datetime | None = None,
 ) -> list[QuantityTransitionResult]:
+    lock_commercial_lifecycle(db)
     point = now or utcnow()
     account_ids = list(
         db.execute(
@@ -1448,7 +1573,7 @@ def apply_due_quantity_transitions(
     results: list[QuantityTransitionResult] = []
     for account_id in account_ids:
         account = db.execute(
-            select(BillingAccount).where(BillingAccount.id == account_id).with_for_update()
+            select(BillingAccount).where(BillingAccount.id == account_id).with_for_update().execution_options(populate_existing=True)
         ).scalar_one_or_none()
         if (
             account is None
@@ -1471,7 +1596,7 @@ def apply_due_quantity_transitions(
         offer = db.get(BillingOffer, account.offer_id)
         user = db.get(User, account.user_id)
         grant = db.execute(
-            select(AccessGrant).where(AccessGrant.id == account.access_grant_id).with_for_update()
+            select(AccessGrant).where(AccessGrant.id == account.access_grant_id).with_for_update().execution_options(populate_existing=True)
         ).scalar_one_or_none()
         if offer is None or not offer.active or user is None or grant is None:
             raise BillingConflict("due commercial quantity transition linkage is unavailable")
