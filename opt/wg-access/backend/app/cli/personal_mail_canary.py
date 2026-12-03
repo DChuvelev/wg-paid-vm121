@@ -13,6 +13,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.db.session import engine
+from app.services.commercial_transaction import lock_commercial_lifecycle
 from app.models import PersonalMailOutbox, ReferralProgram, User
 from app.services.admin_broadcast_worker import rate_limit
 from app.services.auth_v2 import issue_referral_reminder_magic_link
@@ -61,9 +62,11 @@ def run_canary(bind, *, email: str, deliver, transport_ready, limit: int) -> dic
             if not locked:
                 return {'stop': 'personal_locked', 'attempted': 0}
             with Session(bind, autoflush=False) as db:
+                lock_commercial_lifecycle(db)
                 program = db.scalar(select(ReferralProgram).where(ReferralProgram.key == 1).with_for_update())
                 if (program is None or program.personal_send_enabled or program.pilot_send_enabled
-                        or program.new_awards_enabled or program.activated_at is not None):
+                        or program.new_awards_enabled or program.activated_at is not None
+                        or program.reward_send_enabled or program.renewal_send_enabled):
                     return {'stop': 'program_not_dormant', 'attempted': 0}
                 now = utcnow()
                 user = db.execute(select(User).where(User.email == recipient).with_for_update()).scalar_one_or_none()

@@ -1,4 +1,4 @@
-"""Dormant Pilot outbox logic. No CLI, scheduler, or live transport binding.
+"""Shared personal outbox logic; no additional queue or scheduler.
 
 The caller must supply the transport and safe-landing URL builder. Do not bind
 real delivery before browser and policy acceptance. A separate host singleton
@@ -18,7 +18,10 @@ from sqlalchemy.orm import Session
 
 from app.services.commercial_transaction import lock_commercial_lifecycle
 from app.models import AccessGrant, PersonalMailOutbox, Plan, ReferralProgram, User
-from app.services.auth_v2 import AuthV2Error, issue_referral_reminder_magic_link
+from app.services.auth_v2 import AuthV2Error, issue_referral_reminder_magic_link, issue_commercial_personal_magic_link
+from app.services.personal_mail_commercial import KIND_FLAGS, kind_enabled, lock_program, reward_eligibility, renewal_eligibility
+from app.services.commercial import referral_capability, ReferralNotEligible
+from app.services.coverage_projection import CoverageProjection
 from app.services.domain_v2 import InvalidIdentity, normalize_email, record_audit_event, utcnow
 from app.services.personal_mail import pilot_dedupe_key, pilot_due, pilot_eligible
 from app.services.queue_mail_budget import recent_queue_claims
@@ -80,6 +83,9 @@ class PilotClaim:
     id: UUID
     recipient: str = field(repr=False)
     token: str = field(repr=False)
+    kind: str = 'pilot_monthly'
+    projection: CoverageProjection | None = field(default=None, repr=False)
+    referral_allowed: bool = False
 
 
 def pilot_message(personal_url: str) -> tuple[str, str]:
@@ -112,7 +118,7 @@ def _recover(engine: Engine) -> int:
     # Only under the exclusive worker lock. Never replay a claim after a crash.
     with Session(engine, autoflush=False) as db:
         rows = db.scalars(select(PersonalMailOutbox).where(
-            PersonalMailOutbox.kind == 'pilot_monthly', PersonalMailOutbox.state == 'claimed',
+            PersonalMailOutbox.kind.in_(tuple(KIND_FLAGS)), PersonalMailOutbox.state == 'claimed',
         ).order_by(PersonalMailOutbox.id).with_for_update()).all()
         for row in rows:
             _finish(db, row, 'uncertain', utcnow(), 'interrupted_or_unknown')
@@ -122,27 +128,54 @@ def _recover(engine: Engine) -> int:
 
 def _claim(engine: Engine, limit: int) -> tuple[str, PilotClaim | None]:
     with Session(engine, autoflush=False) as db:
-        if not _enabled(db):
+        lock_commercial_lifecycle(db)
+        program = lock_program(db)
+        enabled = [kind for kind in KIND_FLAGS if kind_enabled(program, kind)]
+        if not enabled:
             return 'disabled', None
         now = utcnow()
         used = recent_queue_claims(db, now)
         if used >= limit:
             return 'rate_limited', None
         row = db.scalar(select(PersonalMailOutbox).where(
-            PersonalMailOutbox.kind == 'pilot_monthly', PersonalMailOutbox.state == 'queued',
+            PersonalMailOutbox.kind.in_(enabled), PersonalMailOutbox.state == 'queued',
             PersonalMailOutbox.not_before <= now,
         ).order_by(PersonalMailOutbox.not_before, PersonalMailOutbox.id)
           .limit(1).with_for_update(skip_locked=True))
         if row is None:
             return 'idle', None
-        if row.dedupe_key != pilot_dedupe_key(row.user_id, now):
-            _finish(db, row, 'suppressed', now, 'stale_month')
+        projection = None
+        referral_allowed = False
+        if row.attempt_count != 0 or row.token_id is not None or row.claimed_at is not None:
+            _finish(db, row, 'uncertain', now, 'unexpected_prior_attempt')
             db.commit()
-            return 'suppressed', None
-        if not pilot_eligible(db, user_id=row.user_id, now=now):
-            _finish(db, row, 'suppressed', now, 'no_longer_eligible')
-            db.commit()
-            return 'suppressed', None
+            return 'uncertain', None
+        if row.kind == 'pilot_monthly':
+            if row.dedupe_key != pilot_dedupe_key(row.user_id, now):
+                _finish(db, row, 'suppressed', now, 'stale_month')
+                db.commit()
+                return 'suppressed', None
+            if not pilot_eligible(db, user_id=row.user_id, now=now):
+                _finish(db, row, 'suppressed', now, 'no_longer_eligible')
+                db.commit()
+                return 'suppressed', None
+        else:
+            check = reward_eligibility if row.kind == 'referral_reward' else renewal_eligibility
+            decision = check(db, row=row, now=now)
+            if decision.state == 'suppress':
+                _finish(db, row, 'suppressed', now, decision.reason)
+                db.commit()
+                return 'suppressed', None
+            if decision.state != 'ready':
+                row.not_before = now + timedelta(minutes=5)
+                db.commit()
+                return 'deferred', None
+            projection = decision.projection
+            if row.kind == 'renewal' and program.new_awards_enabled and program.activated_at is not None:
+                try:
+                    referral_allowed = bool(referral_capability(db, user_id=row.user_id, now=now).can_create)
+                except ReferralNotEligible:
+                    pass
         user = db.get(User, row.user_id)
         try:
             recipient = normalize_email(user.email)
@@ -153,7 +186,8 @@ def _claim(engine: Engine, limit: int) -> tuple[str, PilotClaim | None]:
         # Auth primitive repeats eligibility/flags. If a race invalidated it,
         # discard this transaction, never send, reconsider on next invocation.
         try:
-            link = issue_referral_reminder_magic_link(db, user=user)
+            link = (issue_referral_reminder_magic_link(db, user=user) if row.kind == 'pilot_monthly'
+                    else issue_commercial_personal_magic_link(db, user=user, outbox=row))
         except AuthV2Error:
             db.rollback()
             return 'eligibility_changed', None
@@ -163,7 +197,7 @@ def _claim(engine: Engine, limit: int) -> tuple[str, PilotClaim | None]:
         row.token_id = link.row.id
         row.error_code = None
         _audit(db, row, 'claimed')
-        job = PilotClaim(row.id, recipient, link.token)
+        job = PilotClaim(row.id, recipient, link.token, row.kind, projection, referral_allowed)
         db.commit()  # Durable claim AND hashed token before transport.
         return 'claimed', job
 
@@ -179,7 +213,7 @@ def _settle(engine: Engine, claim: PilotClaim, *, accepted: bool) -> None:
         db.commit()
 
 
-def run_pilot_batch(engine: Engine, *, deliver: Callable[[PilotClaim], None],
+def run_personal_batch(engine: Engine, *, deliver: Callable[[PilotClaim], None],
                     transport_ready: Callable[[], bool], limit: int = MAX_PER_MINUTE) -> dict:
     """Internal bounded runner. No default real transport; no automatic retry.
 
@@ -189,7 +223,7 @@ def run_pilot_batch(engine: Engine, *, deliver: Callable[[PilotClaim], None],
     """
     if type(limit) is not int or not 1 <= limit <= MAX_PER_MINUTE:
         raise ValueError('personal mail cap must be 1..10')
-    stats = {'accepted': 0, 'uncertain': 0, 'suppressed': 0, 'failed': 0, 'recovered': 0, 'stop': 'limit'}
+    stats = {'accepted': 0, 'uncertain': 0, 'suppressed': 0, 'failed': 0, 'recovered': 0, 'deferred': 0, 'stop': 'limit'}
     # Dedicated DB connection holds a session-level singleton lock, never an
     # open transaction across transport. No global lifecycle lock is introduced.
     with engine.connect() as conn:
@@ -209,7 +243,9 @@ def run_pilot_batch(engine: Engine, *, deliver: Callable[[PilotClaim], None],
                 stats['stop'] = 'recovered_uncertain'
                 return stats
             with Session(engine, autoflush=False) as db:
-                if not _enabled(db):
+                lock_commercial_lifecycle(db)
+                program = lock_program(db)
+                if not any(kind_enabled(program, kind) for kind in KIND_FLAGS):
                     stats['stop'] = 'disabled'
                     return stats
             for _ in range(limit):
@@ -217,10 +253,12 @@ def run_pilot_batch(engine: Engine, *, deliver: Callable[[PilotClaim], None],
                     stats['stop'] = 'transport_unavailable'
                     break
                 state, claim = _claim(engine, limit)
-                if state in {'suppressed', 'failed'}:
+                if state in {'suppressed', 'failed', 'deferred'}:
                     stats[state] += 1
                     continue
                 if state != 'claimed':
+                    if state == 'uncertain':
+                        stats['uncertain'] += 1
                     stats['stop'] = state
                     break
                 try:

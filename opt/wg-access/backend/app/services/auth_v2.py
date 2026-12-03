@@ -18,6 +18,7 @@ from app.models import (
     Invite,
     InviteRedemption,
     MagicLinkToken,
+    PersonalMailOutbox,
     Plan,
     User,
 )
@@ -1593,6 +1594,7 @@ def issue_referral_reminder_magic_link(
                             .with_for_update().execution_options(populate_existing=True))
         allowed = bool(program and not program.personal_send_enabled and not program.pilot_send_enabled
                        and not program.new_awards_enabled and program.activated_at is None
+                       and not program.reward_send_enabled and not program.renewal_send_enabled
                        and canary_user_id == user.id)
     if not allowed or not pilot_eligible(db, user_id=user.id, now=now):
         raise AuthV2Error("referral reminder user is not eligible or sending is disabled")
@@ -1611,6 +1613,34 @@ def issue_referral_reminder_magic_link(
         request_id=request_id_or_new(request_id), payload={"canary": True} if canary_user_id is not None else {},
     )
     return MagicLinkIssueResult(row=row, token=tok.raw)
+
+def issue_commercial_personal_magic_link(db: Session, *, user: User, outbox) -> MagicLinkIssueResult:
+    """Only a checked, still-queued commercial outbox row can issue a personal token."""
+    from app.services.personal_mail_commercial import (
+        kind_enabled, lock_program, reward_eligibility, renewal_eligibility,
+    )
+    now = utcnow()
+    program = lock_program(db)
+    if (outbox.kind not in {'referral_reward', 'renewal'} or outbox.user_id != user.id
+            or outbox.state != 'queued' or outbox.attempt_count != 0
+            or outbox.token_id is not None or outbox.claimed_at is not None
+            or not kind_enabled(program, outbox.kind)):
+        raise AuthV2Error('personal mail issuance unavailable')
+    check = reward_eligibility if outbox.kind == 'referral_reward' else renewal_eligibility
+    if check(db, row=outbox, now=now).state != 'ready':
+        raise AuthV2Error('personal mail eligibility changed')
+    tok = secret_token()
+    row = MagicLinkToken(id=uuid.uuid4(), token_hash=tok.digest, email=normalize_email(user.email),
+        user_id=user.id, invite_id=None,
+        purpose='referral_login' if outbox.kind == 'referral_reward' else 'renewal_login',
+        expires_at=now + timedelta(seconds=REFERRAL_LOGIN_TTL_SECONDS), consumed_at=None, created_at=now)
+    db.add(row)
+    db.flush()
+    record_audit_event(db, event_type='personal_mail.magic_link_issued', actor_kind='system',
+        actor_user_id=user.id, object_type='magic_link_token', object_id=str(row.id),
+        payload={'kind': outbox.kind})
+    return MagicLinkIssueResult(row=row, token=tok.raw)
+
 
 def _issue_session_for_user(
     db: Session,
@@ -1712,7 +1742,9 @@ def consume_magic_link(
         user = db.get(User, row.user_id)
         if user is None or user.email_verified_at is None or user.deletion_requested_at is not None:
             raise MagicLinkRejected("invalid magic link")
-        if row.purpose == "referral_login":
+        if row.purpose == "referral_login" or (row.purpose == "renewal_login" and db.scalar(
+            select(PersonalMailOutbox.id).where(PersonalMailOutbox.token_id == row.id,
+                                              PersonalMailOutbox.kind == 'renewal').limit(1)) is not None):
             try:
                 current_email = normalize_email(user.email)
             except InvalidIdentity as exc:

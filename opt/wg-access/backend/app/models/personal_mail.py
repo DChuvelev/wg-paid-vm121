@@ -19,6 +19,8 @@ class ReferralProgram(Base):
     new_awards_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text('false'))
     pilot_send_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text('false'))
     personal_send_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text('false'))
+    reward_send_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text('false'))
+    renewal_send_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text('false'))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text('now()'))
 
 
