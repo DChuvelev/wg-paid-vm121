@@ -10,13 +10,20 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.auth_v2 import _require_admin, YOOKASSA_REVIEW_OFFER_CODE
 from app.db.session import get_db
-from app.models import AccessGrant, AuditEvent, BillingAccount, BillingOffer, BillingPayment, User
+from app.models import AccessGrant, AuditEvent, BillingAccount, BillingOffer, BillingPayment, PersonalMailOutbox, User
+from app.services.commercial_transaction import lock_commercial_lifecycle
+from app.services.coverage_projection import coverage_projection, renewal_due
+from app.services.commercial_view import (
+    CommercialView, SettlementView, PersonalMailEvidence, PersonalMailStateCount, ReferralAuditRow,
+    ordinary_commercial, commercial_view, settlement_view, personal_mail_counts, mail_evidence,
+    referral_audit, renewal_boundary,
+)
 
 router = APIRouter(prefix="/v2/admin/billing", tags=["admin-billing"], dependencies=[Depends(_require_admin)])
 Scope = Literal["commercial", "review", "all"]
@@ -97,9 +104,23 @@ def _account_row(db: Session, account: BillingAccount, user: User | None,
     last_payment = _last_success(db, account.id)
     reminders = _account_reminders(db, account)
     valid = [ev for ev in reminders if _reminder_period(ev) is not None]
-    current = next((ev for ev in valid if _reminder_period(ev) == _as_utc(account.current_period_end)), None)
     end = _as_utc(account.current_period_end)
+    commercial = ordinary_commercial(db, account, offer, user)
+    projection = coverage_projection(db, account=account, now=now) if commercial else None
+    view = commercial_view(db, account=account, offer=offer, user=user, grant=grant, now=now,
+                           projection=projection) if commercial else None
+    due_boundary = projection.next_payment_due_at if projection is not None else end
+    accepted = [(ev.occurred_at, _reminder_period(ev)) for ev in valid if ev.occurred_at is not None]
+    if commercial:
+        mail_rows = db.scalars(select(PersonalMailOutbox).where(
+            PersonalMailOutbox.user_id == account.user_id, PersonalMailOutbox.kind == "renewal",
+            PersonalMailOutbox.state == "accepted", PersonalMailOutbox.completed_at.is_not(None))).all()
+        accepted += [(r.completed_at, boundary) for r in mail_rows
+                     if (boundary := renewal_boundary(r, account)) is not None]
     return {
+        "commercial": view,
+        "settlement": settlement_view(db, account=account, now=now) if commercial else None,
+        "personal_mail_counts": personal_mail_counts(db, user_id=account.user_id) if commercial else [],
         "billing_account_id": account.id,
         "user_id": account.user_id,
         "email": user.email if user else None,
@@ -116,10 +137,13 @@ def _account_row(db: Session, account: BillingAccount, user: User | None,
         "quantity_period_end_utc": _as_utc(account.quantity_period_end),
         "last_succeeded_payment_at_utc": _as_utc(last_payment.succeeded_at) if last_payment else None,
         "last_succeeded_payment_amount_kopeks": last_payment.amount_kopeks if last_payment else None,
-        "last_reminder_sent_at_utc": _as_utc(valid[0].occurred_at) if valid else None,
-        "current_period_reminder_sent_at_utc": _as_utc(current.occurred_at) if current else None,
+        "last_reminder_sent_at_utc": max((_as_utc(at) for at, _ in accepted), default=None),
+        "current_period_reminder_sent_at_utc": max((_as_utc(at) for at, boundary in accepted
+                                                   if boundary == due_boundary), default=None),
         "reminder_evidence_truncated": len(reminders) > 200,
-        "due_within_3_days": bool(account.status == "active_paid" and end and now < end <= now + timedelta(days=3)),
+        "due_within_3_days": (renewal_due(projection, now=now) if projection is not None else
+                              bool(offer.code == YOOKASSA_REVIEW_OFFER_CODE and account.status == "active_paid"
+                                   and end and now < end <= now + timedelta(days=3))),
     }
 
 
@@ -180,6 +204,9 @@ def _payment_row(row):
 
 
 class BillingAccountRow(BaseModel):
+    commercial: CommercialView | None = None
+    settlement: SettlementView | None = None
+    personal_mail_counts: list[PersonalMailStateCount] = Field(default_factory=list)
     billing_account_id: UUID
     user_id: UUID
     email: str | None
@@ -255,6 +282,10 @@ class TimelineEvent(BaseModel):
 
 
 class AccountDetailResponse(BaseModel):
+    referral_audit: list[ReferralAuditRow] = Field(default_factory=list)
+    referral_audit_truncated: bool = False
+    personal_mail: list[PersonalMailEvidence] = Field(default_factory=list)
+    personal_mail_truncated: bool = False
     as_of_utc: datetime
     account: BillingAccountRow
     timeline: list[TimelineEvent]
@@ -263,6 +294,8 @@ class AccountDetailResponse(BaseModel):
 
 
 class Overview(BaseModel):
+    commercial_active_period_sources: dict[str, int] = Field(default_factory=dict)
+    settlement_by_severity: dict[str, int] = Field(default_factory=dict)
     as_of_utc: datetime
     period_start_utc: datetime
     period_end_utc: datetime
@@ -285,18 +318,27 @@ class Overview(BaseModel):
 def overview(response: Response, days: LookbackDays = LookbackDays.days_30,
              scope: Scope = "commercial", db: Session = Depends(get_db)):
     _headers(response)
+    lock_commercial_lifecycle(db)
     now = datetime.now(timezone.utc)
     start = now - timedelta(days=days)
     counts = {state: 0 for state in ("trial", "active_paid", "past_due", "expired")}
     counts.update({state: int(count) for state, count in db.execute(_account_totals_query(scope))})
-    due_query = select(func.count(BillingAccount.id)).join(BillingOffer).where(
-        BillingAccount.status == "active_paid", BillingAccount.current_period_end > now,
-        BillingAccount.current_period_end <= now + timedelta(days=3),
-    )
     clause = _scope_clause(scope)
-    if clause is not None:
-        due_query = due_query.where(clause)
-    due = db.execute(due_query).scalar_one()
+    due = 0
+    active_sources = {"paid": 0, "earned": 0, "trial": 0, "unknown": 0}
+    settlements = {"info": 0, "warning": 0, "critical": 0}
+    for account, user, offer, grant in db.execute(_account_query(scope)):
+        if ordinary_commercial(db, account, offer, user):
+            projection = coverage_projection(db, account=account, now=now)
+            if renewal_due(projection, now=now):
+                due += 1
+            if account.status in {"active_paid", "trial"}:
+                active_sources[projection.current_period_source or "unknown"] += 1
+            settlement = settlement_view(db, account=account, now=now)
+            if settlement:
+                settlements[settlement.severity] += 1
+        elif offer.code == YOOKASSA_REVIEW_OFFER_CODE and account.status == "active_paid" and now < account.current_period_end <= now + timedelta(days=3):
+            due += 1
     ever_query = select(func.count(func.distinct(BillingPayment.billing_account_id))).select_from(BillingPayment).join(
         BillingAccount, BillingAccount.id == BillingPayment.billing_account_id
     ).join(BillingOffer, BillingOffer.id == BillingAccount.offer_id).where(BillingPayment.status == "succeeded")
@@ -340,7 +382,19 @@ def overview(response: Response, days: LookbackDays = LookbackDays.days_30,
             (normalized_event_id == normalized_account_id),
         ).join(BillingOffer, BillingOffer.id == BillingAccount.offer_id).where(clause)
     reminder_count = db.execute(reminder_query).scalar_one()
+    if scope != "review":
+        # Count SMTP-accepted rows, not claims or uncertain attempts. Legacy markers are separate evidence.
+        rows = db.execute(select(PersonalMailOutbox, BillingAccount, BillingOffer)
+            .select_from(PersonalMailOutbox)
+            .join(BillingAccount, BillingAccount.user_id == PersonalMailOutbox.user_id)
+            .join(BillingOffer, BillingOffer.id == BillingAccount.offer_id)
+            .where(BillingOffer.code == "commercial-rub-v1", PersonalMailOutbox.kind == "renewal",
+                   PersonalMailOutbox.state == "accepted", PersonalMailOutbox.completed_at >= start,
+                   PersonalMailOutbox.completed_at <= now)).all()
+        reminder_count += sum(renewal_boundary(row, account) is not None for row, account, _ in rows)
     return Overview(
+        commercial_active_period_sources=active_sources,
+        settlement_by_severity=settlements,
         as_of_utc=now, period_start_utc=start, period_end_utc=now, scope=scope,
         accounts_by_status=counts, active_paid_due_within_3_days=due,
         ever_paid_accounts=ever_paid, succeeded_count=succeeded_count,
@@ -358,6 +412,7 @@ def accounts(response: Response, scope: Scope = "commercial", status: AccountSta
              query: str = Query("", max_length=120), limit: int = Query(50, ge=1, le=100),
              offset: int = Query(0, ge=0, le=5000), db: Session = Depends(get_db)):
     _headers(response)
+    lock_commercial_lifecycle(db)
     base = _account_query(scope)
     if status != "all":
         base = base.where(BillingAccount.status == status)
@@ -379,6 +434,7 @@ def accounts(response: Response, scope: Scope = "commercial", status: AccountSta
 def account_detail(account_id: UUID, response: Response, limit: int = Query(50, ge=1, le=100),
                    db: Session = Depends(get_db)):
     _headers(response)
+    lock_commercial_lifecycle(db)
     row = db.execute(_account_query("all").where(BillingAccount.id == account_id)).one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="billing_account_not_found")
@@ -427,8 +483,12 @@ def account_detail(account_id: UUID, response: Response, limit: int = Query(50, 
             if isinstance(ev.payload_json, dict) and ev.payload_json.get("purpose") == "renewal_login":
                 timeline.append({"type": "reminder_link_used", "at_utc": _as_utc(ev.occurred_at),
                                  "evidence_source": "audit_events", "period_end_utc": issued_tokens[ev.object_id]})
+    referral_rows, referral_truncated = referral_audit(db, account=account) if item["commercial"] is not None else ([], False)
+    mail_rows, mail_truncated = mail_evidence(db, account=account) if item["commercial"] is not None else ([], False)
     timeline.sort(key=lambda value: value["at_utc"] or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
     return {"as_of_utc": now, "account": item, "timeline": timeline[:300],
+            "referral_audit": referral_rows, "referral_audit_truncated": referral_truncated,
+            "personal_mail": mail_rows, "personal_mail_truncated": mail_truncated,
             "timeline_truncated": (len(timeline) > 300 or len(payments) > limit or len(sent_rows) > 200 or len(issued) > 200),
             "reminder_delivery_read_tracking": False}
 

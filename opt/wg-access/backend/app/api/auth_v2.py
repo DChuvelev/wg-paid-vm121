@@ -16,6 +16,7 @@ from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.services.commercial_transaction import lock_commercial_lifecycle
+from app.services.commercial_view import CommercialView, PersonalMailStateCount, commercial_view, personal_mail_counts
 from app.config import settings
 from app.services.admin_auth import AdminAuthorizationUnavailable, admin_token_matches, load_admin_token
 from app.agent_trigger import trigger_wg_access_agent_best_effort
@@ -1749,6 +1750,7 @@ class GrantSummary(BaseModel):
 
 
 class BillingAccountSummary(BaseModel):
+    commercial: CommercialView | None = None
     access_grant_id: UUID
     status: Literal["trial", "active_paid", "past_due", "expired"]
     current_period_start: datetime
@@ -1848,7 +1850,10 @@ def _account_billing_summary(db: Session, *, user: User) -> BillingAccountSummar
     retirement_ids = scheduled_retirement_configuration_ids(db, account=account)
     pending_q = int(account.pending_slot_quantity) if account.pending_slot_quantity is not None else None
     point = utcnow()
+    view = commercial_view(db, account=account, offer=offer, user=user, grant=grant, now=point)
+    actions_safe = view is None or (not view.settlement_blocked and view.coverage_state in {"covered", "trial", "inactive", "cancel_at_period_end"})
     return BillingAccountSummary(
+        commercial=view,
         access_grant_id=account.access_grant_id,
         status=account.status,
         current_period_start=account.current_period_start,
@@ -1868,13 +1873,13 @@ def _account_billing_summary(db: Session, *, user: User) -> BillingAccountSummar
         ),
         retirement_configuration_ids=retirement_ids,
         can_renew=(
-            account.billing_mode == "manual"
+            actions_safe and account.billing_mode == "manual"
             and account.status in {"trial", "active_paid", "expired"}
             and account.pending_slot_quantity is None
             and not ordinary_renewal_covered_by_credit(db, account=account, now=point)
         ),
         can_add_devices_now=(
-            account.status == "active_paid"
+            actions_safe and account.status == "active_paid"
             and int(account.slot_quantity) < int(offer.max_slot_quantity)
             and account.quantity_period_start <= point < account.quantity_period_end
             and current_quantity_period_is_paid(db, account=account, now=point)
@@ -1912,6 +1917,10 @@ def _account_referral_summary(db: Session, *, user: User) -> ReferralCapabilityS
 
 
 def _account_me_response(db: Session, *, user: User) -> AccountMeResponse:
+    lock_commercial_lifecycle(db)
+    db.refresh(user)
+    if user.deletion_requested_at is not None:
+        raise HTTPException(status_code=401, detail="unauthorized")
     grants = db.execute(
         select(AccessGrant).where(AccessGrant.user_id == user.id).order_by(AccessGrant.created_at.asc())
     ).scalars().all()
@@ -3324,6 +3333,7 @@ class AdminBulkInviteCreateResponse(BaseModel):
 
 
 class AdminUserSummary(BaseModel):
+    personal_mail_counts: list[PersonalMailStateCount] = Field(default_factory=list)
     user_id: UUID
     email: str
     display_name: str | None
@@ -4431,6 +4441,7 @@ def admin_list_users(
         invite = registration[1] if registration else None
         result.append(
             AdminUserSummary(
+                personal_mail_counts=personal_mail_counts(db, user_id=user.id),
                 user_id=user.id,
                 email=user.email,
                 display_name=user.display_name,
