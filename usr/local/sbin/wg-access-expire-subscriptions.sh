@@ -60,22 +60,15 @@ from app.services.domain_v2 import (
     DomainV2Error,
     record_audit_event,
     request_configuration_disable,
+    terminalize_superseded_provision_jobs,
 )
 from app.services.billing import (
     apply_due_quantity_transitions,
     current_quantity_period_is_paid,
     settle_due_prepayment_receipts,
 )
-# Temporary L2 rollout compatibility: before the backend migration there is no
-# Commercial lifecycle module. Once installed, use its existing transaction
-# guard, not a second lock. Never hide a broken installed module/dependency.
-try:
-    from app.services.commercial_transaction import lock_commercial_lifecycle
-except ModuleNotFoundError as exc:
-    if exc.name != "app.services.commercial_transaction":
-        raise
-    lock_commercial_lifecycle = None
-
+from app.services.commercial_transaction import lock_commercial_lifecycle
+from app.services.commercial import active_referral_invite_predicates
 from app.services.auth_v2 import issue_renewal_reminder_magic_link
 from app.services.mail_delivery import deliver_renewal_reminder_email
 
@@ -128,29 +121,6 @@ def _validate_slot_mirror(db, *, grant, slot):
     return profiles
 
 
-def _terminalize_superseded_provision_jobs(db, *, profiles, now):
-    profile_ids = [profile.id for profile in profiles]
-    if not profile_ids:
-        return 0
-
-    jobs = db.execute(
-        select(ProvisioningJob)
-        .where(ProvisioningJob.connection_profile_id.in_(profile_ids))
-        .where(ProvisioningJob.action == "provision_profile")
-        .where(ProvisioningJob.status.in_(("pending", "running")))
-        .order_by(ProvisioningJob.created_at.asc())
-        .with_for_update()
-    ).scalars().all()
-
-    for job in jobs:
-        job.status = "failed"
-        job.completed_at = now
-        job.next_attempt_at = None
-        job.last_error = "superseded by access-grant expiry"
-    db.flush()
-    return len(jobs)
-
-
 def _expire_commercial_state(db, *, grant, now):
     account = db.execute(
         select(BillingAccount)
@@ -163,11 +133,7 @@ def _expire_commercial_state(db, *, grant, now):
 
     active_referrals = db.execute(
         select(Invite)
-        .where(Invite.created_by_kind == "user")
-        .where(Invite.created_by_user_id == account.user_id)
-        .where(Invite.revoked_at.is_(None))
-        .where(Invite.used_count < Invite.max_uses)
-        .where((Invite.expires_at.is_(None)) | (Invite.expires_at > now))
+        .where(*active_referral_invite_predicates(user_id=account.user_id, now=now))
         .order_by(Invite.created_at.asc(), Invite.id.asc())
         .with_for_update()
     ).scalars().all()
@@ -208,8 +174,7 @@ def _check_finite_grant_integrity(db):
 
 
 def _process_due_grant(db, *, grant_id, now):
-    if lock_commercial_lifecycle is not None:
-        lock_commercial_lifecycle(db)
+    lock_commercial_lifecycle(db)
     grant = db.execute(
         select(AccessGrant)
         .where(AccessGrant.id == grant_id)
@@ -240,10 +205,9 @@ def _process_due_grant(db, *, grant_id, now):
 
     for slot in slots:
         profiles = _validate_slot_mirror(db, grant=grant, slot=slot)
-        grant_superseded_provision_jobs += _terminalize_superseded_provision_jobs(
-            db,
-            profiles=profiles,
-            now=now,
+        grant_superseded_provision_jobs += terminalize_superseded_provision_jobs(
+            db, profile_ids=[profile.id for profile in profiles], now=now,
+            reason="superseded by access-grant expiry",
         )
 
         if all(profile.status == "disabled" for profile in profiles):
