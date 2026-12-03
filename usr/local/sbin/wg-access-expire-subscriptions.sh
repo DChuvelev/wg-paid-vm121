@@ -66,6 +66,16 @@ from app.services.billing import (
     current_quantity_period_is_paid,
     settle_due_prepayment_receipts,
 )
+# Temporary L2 rollout compatibility: before the backend migration there is no
+# Commercial lifecycle module. Once installed, use its existing transaction
+# guard, not a second lock. Never hide a broken installed module/dependency.
+try:
+    from app.services.commercial_transaction import lock_commercial_lifecycle
+except ModuleNotFoundError as exc:
+    if exc.name != "app.services.commercial_transaction":
+        raise
+    lock_commercial_lifecycle = None
+
 from app.services.auth_v2 import issue_renewal_reminder_magic_link
 from app.services.mail_delivery import deliver_renewal_reminder_email
 
@@ -198,10 +208,13 @@ def _check_finite_grant_integrity(db):
 
 
 def _process_due_grant(db, *, grant_id, now):
+    if lock_commercial_lifecycle is not None:
+        lock_commercial_lifecycle(db)
     grant = db.execute(
         select(AccessGrant)
         .where(AccessGrant.id == grant_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     ).scalar_one_or_none()
 
     if (
