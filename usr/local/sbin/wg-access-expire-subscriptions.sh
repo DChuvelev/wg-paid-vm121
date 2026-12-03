@@ -36,48 +36,627 @@ out="$LOG_DIR/expire-subscriptions.$(date +%Y%m%d).log"
   fi
 
   docker compose exec -T -e WG_ACCESS_EXPIRY_MODE="$EXPIRY_MODE" backend python - <<'PY'
-# Temporary deployment bridge: exact source identities only; fail closed on mixed state.
-from pathlib import Path
-from hashlib import sha256
-from importlib.util import find_spec
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import os
 import sys
-from sqlalchemy import text
 
-BASELINE = {'alembic/versions/0025_earned_quantity_ops.py': None, 'alembic/versions/0026_retirement_source.py': None, 'app/api/auth_v2.py': '46b85fc0b3abcd6ec52c5401fe76e197856f855f57389edafbd9b5e1e848157d', 'app/models/__init__.py': '6216b3aaee334177bace834ba03c56b04e51c25b4698365ee7b8da3a2d01a474', 'app/models/core.py': 'a5c174906a49be37c5e31504b57ca9001e0d97cf56958e047c94a9b1df242888', 'app/services/billing.py': '2254d68c1c7c030698f41a790b78457caceb7401fd09627c1db8d1762812b3a9'}
-TARGET = {'alembic/versions/0025_earned_quantity_ops.py': '5280d3c94d271655ecc8b6add0cc301f544424c930c05278eb8e2d3779667b59', 'alembic/versions/0026_retirement_source.py': '2ab36bcca733fbc89d9d504002bbb9a4e3828b384fbe6e345a99eed7b2ce443e', 'app/api/auth_v2.py': 'cfa77a33ec05ab2ca45eb08a876948970f356e3398875073a8a8e4c133536ec1', 'app/models/__init__.py': '9af4ef6c587106ff509be18058b24830f83bfa357b4e2d900922e6d00b984e58', 'app/models/core.py': 'db391b3716fa0d948320dce72c0abc04ba784abfab0eda62253af40d8a7ba087', 'app/services/billing.py': '86ce5d8368a4541bac2f99f86f0a76fcc9650dfd31ce07495f7772c32852c097'}
-OLD_PROGRAM = b'from __future__ import annotations\n\nfrom datetime import datetime, timedelta, timezone\nimport os\nimport sys\n\nfrom sqlalchemy import select\n\nfrom app.agent_trigger import trigger_wg_access_agent_best_effort\nfrom app.db.session import SessionLocal\nfrom app.models import (\n    AccessGrant,\n    AuditEvent,\n    BillingAccount,\n    ConnectionProfile,\n    ConnectionSlot,\n    Invite,\n    ProvisioningJob,\n    User,\n)\nfrom app.services.domain_v2 import (\n    DomainV2Error,\n    record_audit_event,\n    request_configuration_disable,\n    terminalize_superseded_provision_jobs,\n)\nfrom app.services.billing import (\n    apply_due_quantity_transitions,\n    current_quantity_period_is_paid,\n    settle_due_prepayment_receipts,\n)\nfrom app.services.commercial_transaction import lock_commercial_lifecycle\nfrom app.services.commercial import active_referral_invite_predicates\nfrom app.services.auth_v2 import issue_renewal_reminder_magic_link\nfrom app.services.mail_delivery import deliver_renewal_reminder_email\n\nEXPECTED_PROTOCOLS = {"wireguard", "amneziawg"}\nMODE = os.environ.get("WG_ACCESS_EXPIRY_MODE", "run")\nif MODE not in {"run", "check"}:\n    raise SystemExit("invalid WG_ACCESS_EXPIRY_MODE")\n\n\ndef _fmt(value):\n    return value.isoformat() if value is not None else "NULL"\n\n\ndef _validate_slot_mirror(db, *, grant, slot):\n    if slot.expires_at != grant.valid_until:\n        raise DomainV2Error(\n            "expiry mirror drift "\n            f"grant={grant.id} slot={slot.id} "\n            f"grant_until={_fmt(grant.valid_until)} slot_until={_fmt(slot.expires_at)}"\n        )\n\n    profiles = db.execute(\n        select(ConnectionProfile)\n        .where(ConnectionProfile.connection_slot_id == slot.id)\n        .order_by(ConnectionProfile.protocol.asc())\n        .with_for_update()\n    ).scalars().all()\n\n    by_protocol = {profile.protocol: profile for profile in profiles}\n    if set(by_protocol) != EXPECTED_PROTOCOLS:\n        raise DomainV2Error(\n            "configuration protocol pair drift "\n            f"grant={grant.id} slot={slot.id} protocols={sorted(by_protocol)}"\n        )\n\n    for protocol in sorted(EXPECTED_PROTOCOLS):\n        profile = by_protocol[protocol]\n        if profile.access_grant_id != grant.id:\n            raise DomainV2Error(\n                "configuration grant linkage drift "\n                f"grant={grant.id} slot={slot.id} profile={profile.id} protocol={protocol}"\n            )\n        if profile.expires_at != grant.valid_until:\n            raise DomainV2Error(\n                "profile expiry mirror drift "\n                f"grant={grant.id} slot={slot.id} profile={profile.id} protocol={protocol} "\n                f"grant_until={_fmt(grant.valid_until)} profile_until={_fmt(profile.expires_at)}"\n            )\n\n    return profiles\n\n\ndef _expire_commercial_state(db, *, grant, now):\n    account = db.execute(\n        select(BillingAccount)\n        .where(BillingAccount.access_grant_id == grant.id)\n        .with_for_update()\n    ).scalar_one_or_none()\n\n    if account is None:\n        return {"account_expired": 0, "referrals_revoked": 0}\n\n    active_referrals = db.execute(\n        select(Invite)\n        .where(*active_referral_invite_predicates(user_id=account.user_id, now=now))\n        .order_by(Invite.created_at.asc(), Invite.id.asc())\n        .with_for_update()\n    ).scalars().all()\n\n    account.status = "expired"\n    account.updated_at = now\n    for invite in active_referrals:\n        invite.revoked_at = now\n    db.flush()\n\n    return {\n        "account_expired": 1,\n        "referrals_revoked": len(active_referrals),\n    }\n\n\ndef _check_finite_grant_integrity(db):\n    grants = db.execute(\n        select(AccessGrant)\n        .where(AccessGrant.status == "active")\n        .where(AccessGrant.valid_until.is_not(None))\n        .order_by(AccessGrant.valid_until.asc(), AccessGrant.id.asc())\n    ).scalars().all()\n\n    slots_checked = 0\n    for grant in grants:\n        slots = db.execute(\n            select(ConnectionSlot)\n            .where(ConnectionSlot.access_grant_id == grant.id)\n            .where(ConnectionSlot.disabled_at.is_(None))\n            .order_by(ConnectionSlot.created_at.asc(), ConnectionSlot.id.asc())\n        ).scalars().all()\n        for slot in slots:\n            _validate_slot_mirror(db, grant=grant, slot=slot)\n            slots_checked += 1\n\n    return len(grants), slots_checked\n\n\ndef _process_due_grant(db, *, grant_id, now):\n    lock_commercial_lifecycle(db)\n    grant = db.execute(\n        select(AccessGrant)\n        .where(AccessGrant.id == grant_id)\n        .with_for_update()\n        .execution_options(populate_existing=True)\n    ).scalar_one_or_none()\n\n    if (\n        grant is None\n        or grant.status != "active"\n        or grant.valid_until is None\n        or grant.valid_until > now\n    ):\n        return None\n\n    slots = db.execute(\n        select(ConnectionSlot)\n        .where(ConnectionSlot.access_grant_id == grant.id)\n        .where(ConnectionSlot.disabled_at.is_(None))\n        .order_by(ConnectionSlot.created_at.asc(), ConnectionSlot.id.asc())\n        .with_for_update()\n    ).scalars().all()\n\n    grant_slot_details = []\n    grant_slots_retired = 0\n    grant_disable_jobs_created = 0\n    grant_superseded_provision_jobs = 0\n\n    for slot in slots:\n        profiles = _validate_slot_mirror(db, grant=grant, slot=slot)\n        grant_superseded_provision_jobs += terminalize_superseded_provision_jobs(\n            db, profile_ids=[profile.id for profile in profiles], now=now,\n            reason="superseded by access-grant expiry",\n        )\n\n        if all(profile.status == "disabled" for profile in profiles):\n            raise DomainV2Error(\n                "slot terminal-state drift: both profiles disabled while slot remains live "\n                f"grant={grant.id} slot={slot.id}"\n            )\n\n        disable_results = request_configuration_disable(db, slot_id=slot.id)\n        if any(job.status not in {"pending", "running"} for _, job, _ in disable_results):\n            raise DomainV2Error(\n                "configuration disable intent is not actionable "\n                f"grant={grant.id} slot={slot.id}"\n            )\n\n        created_here = sum(int(created) for _, _, created in disable_results)\n        grant_disable_jobs_created += created_here\n        grant_slots_retired += 1\n        grant_slot_details.append(\n            {\n                "connection_slot_id": str(slot.id),\n                "disable_jobs_created": created_here,\n                "protocols": [profile.protocol for profile, _, _ in disable_results],\n            }\n        )\n\n    commercial = _expire_commercial_state(db, grant=grant, now=now)\n\n    grant.status = "expired"\n    grant.updated_at = now\n    record_audit_event(\n        db,\n        event_type="access_grant.expired",\n        actor_kind="system",\n        object_type="access_grant",\n        object_id=str(grant.id),\n        payload={\n            "valid_until": _fmt(grant.valid_until),\n            "expired_at": _fmt(now),\n            "configuration_count": len(slots),\n            "configurations": grant_slot_details,\n        },\n    )\n\n    return {\n        "grant_id": str(grant.id),\n        "valid_until": _fmt(grant.valid_until),\n        "slot_count": len(slots),\n        "slots_retired": grant_slots_retired,\n        "disable_jobs_created": grant_disable_jobs_created,\n        "superseded_provision_jobs": grant_superseded_provision_jobs,\n        "commercial_accounts_expired": commercial["account_expired"],\n        "referrals_revoked": commercial["referrals_revoked"],\n    }\n\n\ndef _due_quantity_transition_ids(db, *, now):\n    return db.execute(\n        select(BillingAccount.id)\n        .where(BillingAccount.pending_period_start.is_not(None))\n        .where(BillingAccount.pending_period_start <= now)\n        .order_by(BillingAccount.pending_period_start.asc(), BillingAccount.id.asc())\n    ).scalars().all()\n\n\nRENEWAL_REMINDER_WINDOW = timedelta(days=3)\nRENEWAL_REMINDER_TTL_SECONDS = 7 * 24 * 60 * 60\nRENEWAL_REMINDER_EVENT = "billing.renewal_reminder.sent"\n\n\ndef _renewal_reminder_marker(account):\n    return f"{account.id}:{account.current_period_end.isoformat()}"\n\n\ndef _eligible_renewal_reminder_accounts(db, *, now):\n    return db.execute(\n        select(BillingAccount)\n        .where(BillingAccount.status == "active_paid")\n        .where(BillingAccount.current_period_end > now)\n        .where(BillingAccount.current_period_end <= now + RENEWAL_REMINDER_WINDOW)\n        .order_by(BillingAccount.current_period_end.asc(), BillingAccount.id.asc())\n    ).scalars().all()\n\n\ndef _renewal_reminder_already_sent(db, *, account):\n    marker = _renewal_reminder_marker(account)\n    return db.execute(\n        select(AuditEvent.id).where(\n            AuditEvent.event_type == RENEWAL_REMINDER_EVENT,\n            AuditEvent.object_type == "billing_account_period",\n            AuditEvent.object_id == marker,\n        )\n    ).scalar_one_or_none() is not None\n\n\ndef _send_due_renewal_reminders(db, *, now):\n    sent = 0\n    skipped_unpaid = 0\n    failures = []\n    accounts = _eligible_renewal_reminder_accounts(db, now=now)\n    for account in accounts:\n        try:\n            if _renewal_reminder_already_sent(db, account=account):\n                db.rollback()\n                continue\n            if not current_quantity_period_is_paid(db, account=account, now=now):\n                db.rollback()\n                skipped_unpaid += 1\n                continue\n            user = db.get(User, account.user_id)\n            if user is None or user.email_verified_at is None or user.deletion_requested_at is not None:\n                raise DomainV2Error(f"renewal reminder user unavailable account={account.id}")\n            issued = issue_renewal_reminder_magic_link(\n                db,\n                user=user,\n                ttl_seconds=RENEWAL_REMINDER_TTL_SECONDS,\n                request_id=f"renewal-reminder:{account.id}:{account.current_period_end.isoformat()}",\n            )\n            if issued.row is None or issued.token is None:\n                raise DomainV2Error(f"renewal reminder magic link unavailable account={account.id}")\n            deliver_renewal_reminder_email(\n                to_email=user.email,\n                token=issued.token,\n                period_end=account.current_period_end,\n            )\n            record_audit_event(\n                db,\n                event_type=RENEWAL_REMINDER_EVENT,\n                actor_kind="system",\n                actor_user_id=user.id,\n                object_type="billing_account_period",\n                object_id=_renewal_reminder_marker(account),\n                payload={\n                    "billing_account_id": str(account.id),\n                    "current_period_end": account.current_period_end.isoformat(),\n                    "magic_link_expires_at": issued.row.expires_at.isoformat(),\n                },\n            )\n            db.commit()\n            sent += 1\n            print(\n                "RENEWAL_REMINDER_SENT="\n                f"account={account.id} period_end={account.current_period_end.isoformat()}"\n            )\n        except Exception as exc:\n            db.rollback()\n            failures.append((str(account.id), type(exc).__name__, str(exc)))\n    return len(accounts), sent, skipped_unpaid, failures\n\n\ndef main():\n    now = datetime.now(timezone.utc)\n    db = SessionLocal()\n    try:\n        if MODE == "check":\n            finite_grants, finite_slots = _check_finite_grant_integrity(db)\n            due_quantity_ids = _due_quantity_transition_ids(db, now=now)\n            renewal_candidates = _eligible_renewal_reminder_accounts(db, now=now)\n            db.rollback()\n            print(f"FINITE_ACTIVE_GRANTS={finite_grants}")\n            print(f"FINITE_ACTIVE_SLOTS_CHECKED={finite_slots}")\n            print(f"DUE_QUANTITY_TRANSITIONS={len(due_quantity_ids)}")\n            print(f"RENEWAL_REMINDER_CANDIDATES={len(renewal_candidates)}")\n\n        quantity_transitions_applied = 0\n        quantity_configurations_created = 0\n        quantity_retirements_requested = 0\n        quantity_wakeup = False\n        prepayment_receipts_settled = 0\n\n        if MODE == "run":\n            # Entitlement transition is local authority and must not depend on a\n            # transient receipt-provider call. Commit it first; the fiscal pass\n            # is independently idempotent and will retry on the next timer run.\n            quantity_results = apply_due_quantity_transitions(db, now=now)\n            db.commit()\n            prepayment_receipts_settled = settle_due_prepayment_receipts(db, now=now)\n            db.commit()\n            quantity_transitions_applied = len(quantity_results)\n            quantity_configurations_created = sum(int(item.configurations_created) for item in quantity_results)\n            quantity_retirements_requested = sum(int(item.retirements_requested) for item in quantity_results)\n            quantity_wakeup = any(bool(item.agent_wakeup_needed) for item in quantity_results)\n            for item in quantity_results:\n                print(\n                    "QUANTITY_TRANSITION="\n                    f"{item.account_id} quantity={item.quantity_before}->{item.quantity_after} "\n                    f"created={item.configurations_created} retirements={item.retirements_requested}"\n                )\n\n        renewal_candidates = 0\n        renewal_reminders_sent = 0\n        renewal_reminders_skipped_unpaid = 0\n        renewal_failures = []\n        if MODE == "run":\n            (\n                renewal_candidates,\n                renewal_reminders_sent,\n                renewal_reminders_skipped_unpaid,\n                renewal_failures,\n            ) = _send_due_renewal_reminders(db, now=now)\n\n        due_ids = db.execute(\n            select(AccessGrant.id)\n            .where(AccessGrant.status == "active")\n            .where(AccessGrant.valid_until.is_not(None))\n            .where(AccessGrant.valid_until <= now)\n            .order_by(AccessGrant.valid_until.asc(), AccessGrant.id.asc())\n        ).scalars().all()\n        db.rollback()\n        print(f"DUE_ACTIVE_GRANTS={len(due_ids)}")\n\n        if MODE == "check":\n            print("RESULT=PASS_DOMAIN_V2_EXPIRY_CHECK")\n            return 0\n\n        grants_expired = 0\n        slots_retired = 0\n        disable_jobs_created = 0\n        superseded_provision_jobs = 0\n        commercial_accounts_expired = 0\n        referrals_revoked = 0\n        failures = []\n        wake_agent = quantity_wakeup\n\n        for grant_id in due_ids:\n            try:\n                result = _process_due_grant(db, grant_id=grant_id, now=now)\n                if result is None:\n                    db.rollback()\n                    continue\n                db.commit()\n                grants_expired += 1\n                slots_retired += result["slots_retired"]\n                disable_jobs_created += result["disable_jobs_created"]\n                superseded_provision_jobs += result["superseded_provision_jobs"]\n                commercial_accounts_expired += result["commercial_accounts_expired"]\n                referrals_revoked += result["referrals_revoked"]\n                wake_agent = wake_agent or bool(result["slots_retired"])\n                print("EXPIRED_GRANT=" f"{result[\'grant_id\']} configurations={result[\'slot_count\']} " f"valid_until={result[\'valid_until\']}")\n            except Exception as exc:\n                db.rollback()\n                failures.append((str(grant_id), type(exc).__name__, str(exc)))\n\n        if wake_agent:\n            trigger_wg_access_agent_best_effort()\n\n        print(f"QUANTITY_TRANSITIONS_APPLIED={quantity_transitions_applied}")\n        print(f"PREPAYMENT_RECEIPTS_SETTLED={prepayment_receipts_settled}")\n        print(f"QUANTITY_CONFIGURATIONS_CREATED={quantity_configurations_created}")\n        print(f"QUANTITY_RETIREMENTS_REQUESTED={quantity_retirements_requested}")\n        print(f"GRANTS_EXPIRED={grants_expired}")\n        print(f"SLOTS_RETIREMENT_REQUESTED={slots_retired}")\n        print(f"DISABLE_JOBS_CREATED={disable_jobs_created}")\n        print(f"SUPERSEDED_PROVISION_JOBS={superseded_provision_jobs}")\n        print(f"COMMERCIAL_ACCOUNTS_EXPIRED={commercial_accounts_expired}")\n        print(f"REFERRALS_REVOKED={referrals_revoked}")\n        print(f"RENEWAL_REMINDER_CANDIDATES={renewal_candidates}")\n        print(f"RENEWAL_REMINDERS_SENT={renewal_reminders_sent}")\n        print(f"RENEWAL_REMINDERS_SKIPPED_UNPAID={renewal_reminders_skipped_unpaid}")\n        print(f"RENEWAL_REMINDER_FAILURES={len(renewal_failures)}")\n        for account_id, exc_type, message in renewal_failures:\n            print(f"RENEWAL_REMINDER_FAILURE account={account_id} type={exc_type} detail={message}", file=sys.stderr)\n        print(f"EXPIRY_FAILURES={len(failures)}")\n        for grant_id, exc_type, message in failures:\n            print(f"EXPIRY_FAILURE grant={grant_id} type={exc_type} detail={message}", file=sys.stderr)\n        if renewal_failures or failures:\n            print("RESULT=FAIL_DOMAIN_V2_EXPIRY")\n            return 1\n        print("RESULT=PASS_DOMAIN_V2_EXPIRY")\n        return 0\n    finally:\n        db.close()\n\n\nif __name__ == "__main__":\n    raise SystemExit(main())'
-NEW_PROGRAM = b'from __future__ import annotations\n\nfrom datetime import datetime, timedelta, timezone\nimport os\nimport sys\n\nfrom sqlalchemy import select\n\nfrom app.agent_trigger import trigger_wg_access_agent_best_effort\nfrom app.db.session import SessionLocal\nfrom app.models import (\n    AccessGrant,\n    AuditEvent,\n    BillingAccount,\n    BillingPayment,\n    BillingOffer,\n    Plan,\n    ConnectionProfile,\n    ConnectionSlot,\n    Invite,\n    ProvisioningJob,\n    User,\n)\nfrom app.services.domain_v2 import (\n    DomainV2Error,\n    record_audit_event,\n    request_configuration_disable,\n    terminalize_superseded_provision_jobs,\n)\nfrom app.services.billing import (\n    apply_due_quantity_transitions,\n    apply_one_earned_boundary,\n    clear_earned_retirement_schedule,\n    current_quantity_period_is_paid,\n    settle_due_prepayment_receipts,\n    reconcile_payment,\n)\nfrom app.services.commercial_transaction import lock_commercial_lifecycle\nfrom app.services.commercial import active_referral_invite_predicates\nfrom app.services.auth_v2 import issue_renewal_reminder_magic_link\nfrom app.services.mail_delivery import deliver_renewal_reminder_email\n\nEXPECTED_PROTOCOLS = {"wireguard", "amneziawg"}\nMODE = os.environ.get("WG_ACCESS_EXPIRY_MODE", "run")\nif MODE not in {"run", "check"}:\n    raise SystemExit("invalid WG_ACCESS_EXPIRY_MODE")\n\n\ndef _fmt(value):\n    return value.isoformat() if value is not None else "NULL"\n\n\ndef _validate_slot_mirror(db, *, grant, slot):\n    if slot.expires_at != grant.valid_until:\n        raise DomainV2Error(\n            "expiry mirror drift "\n            f"grant={grant.id} slot={slot.id} "\n            f"grant_until={_fmt(grant.valid_until)} slot_until={_fmt(slot.expires_at)}"\n        )\n\n    profiles = db.execute(\n        select(ConnectionProfile)\n        .where(ConnectionProfile.connection_slot_id == slot.id)\n        .order_by(ConnectionProfile.protocol.asc())\n        .with_for_update()\n    ).scalars().all()\n\n    by_protocol = {profile.protocol: profile for profile in profiles}\n    if set(by_protocol) != EXPECTED_PROTOCOLS:\n        raise DomainV2Error(\n            "configuration protocol pair drift "\n            f"grant={grant.id} slot={slot.id} protocols={sorted(by_protocol)}"\n        )\n\n    for protocol in sorted(EXPECTED_PROTOCOLS):\n        profile = by_protocol[protocol]\n        if profile.access_grant_id != grant.id:\n            raise DomainV2Error(\n                "configuration grant linkage drift "\n                f"grant={grant.id} slot={slot.id} profile={profile.id} protocol={protocol}"\n            )\n        if profile.expires_at != grant.valid_until:\n            raise DomainV2Error(\n                "profile expiry mirror drift "\n                f"grant={grant.id} slot={slot.id} profile={profile.id} protocol={protocol} "\n                f"grant_until={_fmt(grant.valid_until)} profile_until={_fmt(profile.expires_at)}"\n            )\n\n    return profiles\n\n\ndef _expire_commercial_state(db, *, grant, now):\n    account = db.execute(\n        select(BillingAccount)\n        .where(BillingAccount.access_grant_id == grant.id)\n        .with_for_update()\n    ).scalar_one_or_none()\n\n    if account is None:\n        return {"account_expired": 0, "referrals_revoked": 0}\n\n    active_referrals = db.execute(\n        select(Invite)\n        .where(*active_referral_invite_predicates(user_id=account.user_id, now=now))\n        .order_by(Invite.created_at.asc(), Invite.id.asc())\n        .with_for_update()\n    ).scalars().all()\n\n    clear_earned_retirement_schedule(db, account=account)\n    account.status = "expired"\n    account.updated_at = now\n    for invite in active_referrals:\n        invite.revoked_at = now\n    db.flush()\n\n    return {\n        "account_expired": 1,\n        "referrals_revoked": len(active_referrals),\n    }\n\n\ndef _check_finite_grant_integrity(db):\n    grants = db.execute(\n        select(AccessGrant)\n        .where(AccessGrant.status == "active")\n        .where(AccessGrant.valid_until.is_not(None))\n        .order_by(AccessGrant.valid_until.asc(), AccessGrant.id.asc())\n    ).scalars().all()\n\n    slots_checked = 0\n    for grant in grants:\n        slots = db.execute(\n            select(ConnectionSlot)\n            .where(ConnectionSlot.access_grant_id == grant.id)\n            .where(ConnectionSlot.disabled_at.is_(None))\n            .order_by(ConnectionSlot.created_at.asc(), ConnectionSlot.id.asc())\n        ).scalars().all()\n        for slot in slots:\n            _validate_slot_mirror(db, grant=grant, slot=slot)\n            slots_checked += 1\n\n    return len(grants), slots_checked\n\n\ndef _process_due_grant(db, *, grant_id, now):\n    lock_commercial_lifecycle(db)\n    grant = db.execute(\n        select(AccessGrant)\n        .where(AccessGrant.id == grant_id)\n        .with_for_update()\n        .execution_options(populate_existing=True)\n    ).scalar_one_or_none()\n\n    if (\n        grant is None\n        or grant.status != "active"\n        or grant.valid_until is None\n        or grant.valid_until > now\n    ):\n        return None\n\n    slots = db.execute(\n        select(ConnectionSlot)\n        .where(ConnectionSlot.access_grant_id == grant.id)\n        .where(ConnectionSlot.disabled_at.is_(None))\n        .order_by(ConnectionSlot.created_at.asc(), ConnectionSlot.id.asc())\n        .with_for_update()\n    ).scalars().all()\n\n    grant_slot_details = []\n    grant_slots_retired = 0\n    grant_disable_jobs_created = 0\n    grant_superseded_provision_jobs = 0\n\n    for slot in slots:\n        profiles = _validate_slot_mirror(db, grant=grant, slot=slot)\n        grant_superseded_provision_jobs += terminalize_superseded_provision_jobs(\n            db, profile_ids=[profile.id for profile in profiles], now=now,\n            reason="superseded by access-grant expiry",\n        )\n\n        if all(profile.status == "disabled" for profile in profiles):\n            raise DomainV2Error(\n                "slot terminal-state drift: both profiles disabled while slot remains live "\n                f"grant={grant.id} slot={slot.id}"\n            )\n\n        disable_results = request_configuration_disable(db, slot_id=slot.id)\n        if any(job.status not in {"pending", "running"} for _, job, _ in disable_results):\n            raise DomainV2Error(\n                "configuration disable intent is not actionable "\n                f"grant={grant.id} slot={slot.id}"\n            )\n\n        created_here = sum(int(created) for _, _, created in disable_results)\n        grant_disable_jobs_created += created_here\n        grant_slots_retired += 1\n        grant_slot_details.append(\n            {\n                "connection_slot_id": str(slot.id),\n                "disable_jobs_created": created_here,\n                "protocols": [profile.protocol for profile, _, _ in disable_results],\n            }\n        )\n\n    commercial = _expire_commercial_state(db, grant=grant, now=now)\n\n    grant.status = "expired"\n    grant.updated_at = now\n    record_audit_event(\n        db,\n        event_type="access_grant.expired",\n        actor_kind="system",\n        object_type="access_grant",\n        object_id=str(grant.id),\n        payload={\n            "valid_until": _fmt(grant.valid_until),\n            "expired_at": _fmt(now),\n            "configuration_count": len(slots),\n            "configurations": grant_slot_details,\n        },\n    )\n\n    return {\n        "grant_id": str(grant.id),\n        "valid_until": _fmt(grant.valid_until),\n        "slot_count": len(slots),\n        "slots_retired": grant_slots_retired,\n        "disable_jobs_created": grant_disable_jobs_created,\n        "superseded_provision_jobs": grant_superseded_provision_jobs,\n        "commercial_accounts_expired": commercial["account_expired"],\n        "referrals_revoked": commercial["referrals_revoked"],\n    }\n\n\n# L3B: one serialized local decision per grant; no network calls here.\nMAX_BOUNDARY_TRANSITIONS = 24\n\n\ndef _boundary_work_ids(db, *, now):\n    due_grants = list(db.scalars(select(AccessGrant.id).where(\n        AccessGrant.status == "active", AccessGrant.valid_until.is_not(None),\n        AccessGrant.valid_until <= now).order_by(AccessGrant.valid_until, AccessGrant.id)))\n    paid_grants = list(db.scalars(select(BillingAccount.access_grant_id).where(\n        BillingAccount.pending_period_start.is_not(None),\n        BillingAccount.pending_period_start <= now).order_by(BillingAccount.pending_period_start, BillingAccount.id)))\n    return list(dict.fromkeys(paid_grants + due_grants))\n\n\ndef _advance_due_grant(db, *, grant_id, now, max_transitions=MAX_BOUNDARY_TRANSITIONS):\n    if not 1 <= max_transitions <= MAX_BOUNDARY_TRANSITIONS:\n        raise ValueError("invalid boundary transition budget")\n    lock_commercial_lifecycle(db)\n    grant = db.get(AccessGrant, grant_id, populate_existing=True, with_for_update=True)\n    account = db.scalar(select(BillingAccount).where(BillingAccount.access_grant_id == grant_id)\n                        .with_for_update().execution_options(populate_existing=True))\n    paid = []\n    earned = []\n    def result(outcome, expired=None):\n        return {"outcome": outcome, "paid": paid, "earned": earned, "expired": expired}\n    if grant is None or grant.status != "active" or grant.valid_until is None:\n        return result("not_due")\n    if account is None:\n        expired = _process_due_grant(db, grant_id=grant_id, now=now)\n        return result("expired" if expired else "not_due", expired)\n    for _ in range(max_transitions):\n        if account.quantity_period_end > now and grant.valid_until > now:\n            return result("covered" if paid or earned else "not_due")\n        # Never change an unresolved payment\'s frozen account snapshot.\n        if db.scalar(select(BillingPayment.id).where(\n            BillingPayment.billing_account_id == account.id,\n            BillingPayment.status.in_(("created", "pending"))).limit(1)) is not None:\n            return result("settlement_blocked")\n        # Existing purchased-successor path remains the only paid transition authority.\n        if account.pending_period_start is not None and account.pending_period_start <= now:\n            user = db.get(User, account.user_id, populate_existing=True)\n            if (user is None or user.deletion_requested_at is not None\n                    or account.status not in {"active_paid", "trial"}\n                    or account.pending_period_start != account.quantity_period_end\n                    or account.pending_period_end != account.current_period_end\n                    or grant.valid_until != account.current_period_end):\n                return result("review_required")\n            previous_end = account.quantity_period_end\n            transitions = apply_due_quantity_transitions(db, now=now, account_id=account.id)\n            if len(transitions) != 1 or account.quantity_period_end <= previous_end:\n                raise DomainV2Error("paid boundary failed to advance")\n            paid.extend(transitions)\n            continue\n        if grant.valid_until > now:\n            # Inconsistent due quantity boundary without a due paid successor.\n            return result("review_required")\n        decision = apply_one_earned_boundary(db, account_id=account.id, now=now)\n        if decision.outcome == "consumed":\n            earned.append(decision)\n            continue\n        if decision.outcome in {"ineligible", "uncovered"}:\n            expired = _process_due_grant(db, grant_id=grant_id, now=now)\n            return result("expired" if expired else "not_due", expired)\n        if decision.outcome in {"review_required", "settlement_blocked"}:\n            return result(decision.outcome)\n        # Never expire on an unexpected or contradictory decision.\n        return result("review_required")\n    if account.quantity_period_end > now and grant.valid_until > now:\n        return result("covered")\n    return result("catchup_remaining")\n\n\ndef _process_boundary_batch(db, *, grant_ids, now, max_transitions=MAX_BOUNDARY_TRANSITIONS):\n    outcomes, failures = [], []\n    for grant_id in grant_ids:\n        try:\n            result = _advance_due_grant(db, grant_id=grant_id, now=now, max_transitions=max_transitions)\n            db.commit()\n            outcomes.append((grant_id, result))\n        except Exception as exc:\n            db.rollback()\n            # Do not publish restored user data or SQL parameters.\n            failures.append((grant_id, type(exc).__name__))\n    return outcomes, failures\n\n\n# No new settlement state machine: reuse the existing authoritative provider GET\n# and frozen calculation. Only ordinary manual Commercial accounts at a due\n# boundary; never create/cancel a charge or alter access on provider uncertainty.\nSETTLEMENT_MAX_LOOKUPS = 8\nSETTLEMENT_ESCALATE_SECONDS = 15 * 60\nSETTLEMENT_CRITICAL_SECONDS = 24 * 60 * 60\n\n\ndef _settlement_report_line(grant_id, status, age_seconds, escalate):\n    # Owner-approved diagnostic thresholds measured from the blocked service\n    # period boundary. Neither threshold authorizes expiry, cancellation, a\n    # fabricated extension, another charge, or consumption of earned credit.\n    severity = "INFO"\n    action = "none"\n    if escalate:\n        severity = "CRITICAL" if age_seconds >= SETTLEMENT_CRITICAL_SECONDS else "WARNING"\n        action = "manual_review" if severity == "CRITICAL" else "operator_warning"\n    return (f"BOUNDARY_SETTLEMENT grant={grant_id} status={status} "\n            f"age_seconds={age_seconds} escalate={str(escalate).lower()} "\n            f"severity={severity} action={action}")\n\n\ndef _reconcile_blocked_boundaries(db, *, outcomes, now, max_lookups=SETTLEMENT_MAX_LOOKUPS):\n    if not 1 <= max_lookups <= SETTLEMENT_MAX_LOOKUPS:\n        raise ValueError("invalid settlement lookup budget")\n    blocked = sorted({gid for gid, result in outcomes if result["outcome"] == "settlement_blocked"}, key=str)\n    if not blocked:\n        return [], [], False\n    # Rotate bounded batches across timer windows, with no new persistent queue.\n    # All blocked grants receive a status each pass, even if not selected.\n    offset = (int(now.timestamp()) // 300 * max_lookups) % len(blocked)\n    selected = set((blocked[offset:] + blocked[:offset])[:max_lookups])\n    retry, reports = [], []\n    wake = False\n    for gid in blocked:\n        age = 0\n        try:\n            row = db.execute(select(BillingAccount.id, BillingAccount.quantity_period_end,\n                BillingAccount.billing_mode, BillingAccount.status, BillingOffer.code,\n                BillingAccount.user_id).join(BillingOffer, BillingOffer.id == BillingAccount.offer_id)\n                .where(BillingAccount.access_grant_id == gid)).one_or_none()\n            if row is None:\n                db.rollback(); retry.append(gid); continue\n            aid, boundary, mode, state, offer_code, uid = row\n            age = max(0, int((now - boundary).total_seconds()))\n            user = db.get(User, uid, populate_existing=True)\n            review = db.scalar(select(AccessGrant.id).join(Plan, Plan.id == AccessGrant.plan_id)\n                .where(AccessGrant.user_id == uid, Plan.code == "yookassa-review").limit(1))\n            eligible = (mode == "manual" and state in {"active_paid", "trial"}\n                and offer_code == "commercial-rub-v1" and boundary <= now\n                and user is not None and user.deletion_requested_at is None and review is None)\n            rows = list(db.execute(select(BillingPayment.id, BillingPayment.provider_payment_id)\n                .where(BillingPayment.billing_account_id == aid,\n                    BillingPayment.status.in_(("created", "pending"))).order_by(BillingPayment.id).limit(2)))\n            # End read transaction before network I/O; reconcile_payment itself\n            # fetches provider truth BEFORE the shared lifecycle lock.\n            db.rollback()\n            if not rows:\n                retry.append(gid); status = "already_resolved"\n            elif not eligible:\n                status = "outside_manual_commercial_scope"\n            elif len(rows) != 1:\n                status = "multiple_inflight_review"\n            elif not rows[0][1]:\n                status = "unbound_intent_review"\n            elif gid not in selected:\n                status = "lookup_budget_deferred"\n            else:\n                reconciled = reconcile_payment(db, payment_id=rows[0][0])\n                terminal = reconciled.payment.status in {"succeeded", "canceled"}\n                created = reconciled.configuration is not None\n                status = ("provider_" + reconciled.payment.status) if terminal else "provider_pending"\n                db.commit()\n                wake = wake or created\n                if terminal:\n                    retry.append(gid)\n            reports.append((gid, status, age, age >= SETTLEMENT_ESCALATE_SECONDS and gid not in retry))\n        except Exception as exc:\n            db.rollback()\n            reports.append((gid, "lookup_error_" + type(exc).__name__, age, age >= SETTLEMENT_ESCALATE_SECONDS))\n    return retry, reports, wake\n\n\ndef _boundary_needs_wake(outcomes):\n    return any(any(bool(item.agent_wakeup_needed) for item in r["paid"] + r["earned"])\n        or (r["expired"] is not None and bool(r["expired"]["slots_retired"])) for _, r in outcomes)\n\n\ndef _process_due_with_settlement(db, *, grant_ids, now):\n    # Commit and wake for unaffected users BEFORE contacting payment provider.\n    outcomes, failures = _process_boundary_batch(db, grant_ids=grant_ids, now=now)\n    if _boundary_needs_wake(outcomes):\n        trigger_wg_access_agent_best_effort()\n    retry, reports, wake = _reconcile_blocked_boundaries(db, outcomes=outcomes, now=now)\n    retried, retry_failures = _process_boundary_batch(db, grant_ids=retry, now=now)\n    # A failed retry keeps the original blocked outcome visible; committed\n    # terminal payment truth is never undone by a subsequent boundary error.\n    replaced = {gid for gid, _ in retried}\n    outcomes = [(gid, r) for gid, r in outcomes if gid not in replaced] + retried\n    if wake or _boundary_needs_wake(retried):\n        trigger_wg_access_agent_best_effort()\n    return outcomes, failures + retry_failures, reports\n\n\ndef _due_quantity_transition_ids(db, *, now):\n    return db.execute(\n        select(BillingAccount.id)\n        .where(BillingAccount.pending_period_start.is_not(None))\n        .where(BillingAccount.pending_period_start <= now)\n        .order_by(BillingAccount.pending_period_start.asc(), BillingAccount.id.asc())\n    ).scalars().all()\n\n\nRENEWAL_REMINDER_WINDOW = timedelta(days=3)\nRENEWAL_REMINDER_TTL_SECONDS = 7 * 24 * 60 * 60\nRENEWAL_REMINDER_EVENT = "billing.renewal_reminder.sent"\n\n\ndef _renewal_reminder_marker(account):\n    return f"{account.id}:{account.current_period_end.isoformat()}"\n\n\ndef _eligible_renewal_reminder_accounts(db, *, now):\n    return db.execute(\n        select(BillingAccount)\n        .where(BillingAccount.status == "active_paid")\n        .where(BillingAccount.current_period_end > now)\n        .where(BillingAccount.current_period_end <= now + RENEWAL_REMINDER_WINDOW)\n        .order_by(BillingAccount.current_period_end.asc(), BillingAccount.id.asc())\n    ).scalars().all()\n\n\ndef _renewal_reminder_already_sent(db, *, account):\n    marker = _renewal_reminder_marker(account)\n    return db.execute(\n        select(AuditEvent.id).where(\n            AuditEvent.event_type == RENEWAL_REMINDER_EVENT,\n            AuditEvent.object_type == "billing_account_period",\n            AuditEvent.object_id == marker,\n        )\n    ).scalar_one_or_none() is not None\n\n\ndef _send_due_renewal_reminders(db, *, now):\n    sent = 0\n    skipped_unpaid = 0\n    failures = []\n    accounts = _eligible_renewal_reminder_accounts(db, now=now)\n    for account in accounts:\n        try:\n            if _renewal_reminder_already_sent(db, account=account):\n                db.rollback()\n                continue\n            if not current_quantity_period_is_paid(db, account=account, now=now):\n                db.rollback()\n                skipped_unpaid += 1\n                continue\n            user = db.get(User, account.user_id)\n            if user is None or user.email_verified_at is None or user.deletion_requested_at is not None:\n                raise DomainV2Error(f"renewal reminder user unavailable account={account.id}")\n            issued = issue_renewal_reminder_magic_link(\n                db,\n                user=user,\n                ttl_seconds=RENEWAL_REMINDER_TTL_SECONDS,\n                request_id=f"renewal-reminder:{account.id}:{account.current_period_end.isoformat()}",\n            )\n            if issued.row is None or issued.token is None:\n                raise DomainV2Error(f"renewal reminder magic link unavailable account={account.id}")\n            deliver_renewal_reminder_email(\n                to_email=user.email,\n                token=issued.token,\n                period_end=account.current_period_end,\n            )\n            record_audit_event(\n                db,\n                event_type=RENEWAL_REMINDER_EVENT,\n                actor_kind="system",\n                actor_user_id=user.id,\n                object_type="billing_account_period",\n                object_id=_renewal_reminder_marker(account),\n                payload={\n                    "billing_account_id": str(account.id),\n                    "current_period_end": account.current_period_end.isoformat(),\n                    "magic_link_expires_at": issued.row.expires_at.isoformat(),\n                },\n            )\n            db.commit()\n            sent += 1\n            print(\n                "RENEWAL_REMINDER_SENT="\n                f"account={account.id} period_end={account.current_period_end.isoformat()}"\n            )\n        except Exception as exc:\n            db.rollback()\n            failures.append((str(account.id), type(exc).__name__, str(exc)))\n    return len(accounts), sent, skipped_unpaid, failures\n\n\ndef main():\n    now = datetime.now(timezone.utc)\n    db = SessionLocal()\n    try:\n        if MODE == "check":\n            finite_grants, finite_slots = _check_finite_grant_integrity(db)\n            due_quantity_ids = _due_quantity_transition_ids(db, now=now)\n            renewal_candidates = _eligible_renewal_reminder_accounts(db, now=now)\n            db.rollback()\n            print(f"FINITE_ACTIVE_GRANTS={finite_grants}")\n            print(f"FINITE_ACTIVE_SLOTS_CHECKED={finite_slots}")\n            print(f"DUE_QUANTITY_TRANSITIONS={len(due_quantity_ids)}")\n            print(f"RENEWAL_REMINDER_CANDIDATES={len(renewal_candidates)}")\n\n        due_ids = db.execute(\n            select(AccessGrant.id)\n            .where(AccessGrant.status == "active")\n            .where(AccessGrant.valid_until.is_not(None))\n            .where(AccessGrant.valid_until <= now)\n            .order_by(AccessGrant.valid_until.asc(), AccessGrant.id.asc())\n        ).scalars().all()\n        db.rollback()\n        print(f"DUE_ACTIVE_GRANTS={len(due_ids)}")\n        if MODE == "check":\n            print("RESULT=PASS_DOMAIN_V2_EXPIRY_CHECK")\n            return 0\n\n        work_ids = _boundary_work_ids(db, now=now)\n        db.rollback()\n        outcomes, boundary_failures, settlement_reports = _process_due_with_settlement(db, grant_ids=work_ids, now=now)\n        for gid, status, age, escalate in settlement_reports:\n            print(_settlement_report_line(gid, status, age, escalate), file=sys.stderr)\n        failures = [(str(gid), typ, "boundary transaction rolled back") for gid, typ in boundary_failures]\n        paid = [item for _, result in outcomes for item in result["paid"]]\n        earned = [item for _, result in outcomes for item in result["earned"]]\n        expired = [result["expired"] for _, result in outcomes if result["expired"] is not None]\n        quantity_transitions_applied = len(paid)\n        quantity_configurations_created = sum(int(item.configurations_created) for item in paid)\n        quantity_retirements_requested = sum(int(item.retirements_requested) for item in paid + earned)\n        grants_expired = len(expired)\n        slots_retired = sum(item["slots_retired"] for item in expired)\n        disable_jobs_created = sum(item["disable_jobs_created"] for item in expired)\n        superseded_provision_jobs = sum(item["superseded_provision_jobs"] for item in expired)\n        commercial_accounts_expired = sum(item["commercial_accounts_expired"] for item in expired)\n        referrals_revoked = sum(item["referrals_revoked"] for item in expired)\n        for item in paid:\n            print("QUANTITY_TRANSITION=" f"{item.account_id} quantity={item.quantity_before}->{item.quantity_after} " f"created={item.configurations_created} retirements={item.retirements_requested}")\n        for item in expired:\n            print("EXPIRED_GRANT=" f"{item[\'grant_id\']} configurations={item[\'slot_count\']} " f"valid_until={item[\'valid_until\']}")\n        print(f"EARNED_TRANSITIONS_APPLIED={len(earned)}")\n        blocked = [(gid, result["outcome"]) for gid, result in outcomes if result["outcome"] in {"settlement_blocked", "review_required", "catchup_remaining"}]\n        for gid, reason in blocked:\n            print(f"BOUNDARY_DEFERRED grant={gid} reason={reason}", file=sys.stderr)\n        print(f"BOUNDARY_DEFERRED_COUNT={len(blocked)}")\n\n        # All local entitlement decisions are committed before external I/O.\n        prepayment_receipts_settled = 0\n        fiscal_failed = False\n        try:\n            prepayment_receipts_settled = settle_due_prepayment_receipts(db, now=now)\n            db.commit()\n        except Exception as exc:\n            db.rollback()\n            fiscal_failed = True\n            print(f"PREPAYMENT_RECEIPT_FAILURE type={type(exc).__name__}", file=sys.stderr)\n        renewal_candidates = renewal_reminders_sent = renewal_reminders_skipped_unpaid = 0\n        renewal_failures = []\n        try:\n            (renewal_candidates, renewal_reminders_sent, renewal_reminders_skipped_unpaid, renewal_failures) = _send_due_renewal_reminders(db, now=now)\n        except Exception as exc:\n            db.rollback()\n            renewal_failures.append(("batch", type(exc).__name__, "reminder batch failed"))\n\n        print(f"QUANTITY_TRANSITIONS_APPLIED={quantity_transitions_applied}")\n        print(f"PREPAYMENT_RECEIPTS_SETTLED={prepayment_receipts_settled}")\n        print(f"QUANTITY_CONFIGURATIONS_CREATED={quantity_configurations_created}")\n        print(f"QUANTITY_RETIREMENTS_REQUESTED={quantity_retirements_requested}")\n        print(f"GRANTS_EXPIRED={grants_expired}")\n        print(f"SLOTS_RETIREMENT_REQUESTED={slots_retired}")\n        print(f"DISABLE_JOBS_CREATED={disable_jobs_created}")\n        print(f"SUPERSEDED_PROVISION_JOBS={superseded_provision_jobs}")\n        print(f"COMMERCIAL_ACCOUNTS_EXPIRED={commercial_accounts_expired}")\n        print(f"REFERRALS_REVOKED={referrals_revoked}")\n        print(f"RENEWAL_REMINDER_CANDIDATES={renewal_candidates}")\n        print(f"RENEWAL_REMINDERS_SENT={renewal_reminders_sent}")\n        print(f"RENEWAL_REMINDERS_SKIPPED_UNPAID={renewal_reminders_skipped_unpaid}")\n        print(f"RENEWAL_REMINDER_FAILURES={len(renewal_failures)}")\n        for account_id, exc_type, message in renewal_failures:\n            print(f"RENEWAL_REMINDER_FAILURE account={account_id} type={exc_type} detail={message}", file=sys.stderr)\n        print(f"EXPIRY_FAILURES={len(failures)}")\n        for grant_id, exc_type, message in failures:\n            print(f"EXPIRY_FAILURE grant={grant_id} type={exc_type} detail={message}", file=sys.stderr)\n        if renewal_failures or failures or blocked or fiscal_failed:\n            print("RESULT=FAIL_DOMAIN_V2_EXPIRY")\n            return 1\n        print("RESULT=PASS_DOMAIN_V2_EXPIRY")\n        return 0\n    finally:\n        db.close()\n\n\nif __name__ == "__main__":\n    raise SystemExit(main())'
+from sqlalchemy import select
 
-# app's actual import root, not an operator-supplied path.
-root = Path(find_spec("app.services.billing").origin).resolve().parents[2]
-
-def matches(expected):
-    for rel, digest in expected.items():
-        path = root / rel
-        if digest is None:
-            if path.exists() or path.is_symlink():
-                return False
-        elif not path.is_file() or path.is_symlink() or sha256(path.read_bytes()).hexdigest() != digest:
-            return False
-    return True
-
-if matches(BASELINE):
-    expected_head, program, branch = "0024_referral_ledger", OLD_PROGRAM, "L2"
-elif matches(TARGET):
-    expected_head, program, branch = "0026_retirement_source", NEW_PROGRAM, "L3"
-else:
-    print("RESULT=STOP_L3_EXPIRY_BRIDGE_SOURCE_MISMATCH", file=sys.stderr)
-    raise SystemExit(1)
-
+from app.agent_trigger import trigger_wg_access_agent_best_effort
 from app.db.session import SessionLocal
-with SessionLocal() as db:
-    heads = db.execute(text("SELECT version_num FROM alembic_version")).scalars().all()
-    db.rollback()
-if heads != [expected_head]:
-    print("RESULT=STOP_L3_EXPIRY_BRIDGE_SCHEMA_MISMATCH", file=sys.stderr)
-    raise SystemExit(1)
-print("L3_EXPIRY_BRIDGE_BRANCH=" + branch, flush=True)
-exec(compile(program, "<expiry-" + branch + ">", "exec"), {"__name__": "__main__"})
+from app.models import (
+    AccessGrant,
+    AuditEvent,
+    BillingAccount,
+    BillingPayment,
+    BillingOffer,
+    Plan,
+    ConnectionProfile,
+    ConnectionSlot,
+    Invite,
+    ProvisioningJob,
+    User,
+)
+from app.services.domain_v2 import (
+    DomainV2Error,
+    record_audit_event,
+    request_configuration_disable,
+    terminalize_superseded_provision_jobs,
+)
+from app.services.billing import (
+    apply_due_quantity_transitions,
+    apply_one_earned_boundary,
+    clear_earned_retirement_schedule,
+    current_quantity_period_is_paid,
+    settle_due_prepayment_receipts,
+    reconcile_payment,
+)
+from app.services.commercial_transaction import lock_commercial_lifecycle
+from app.services.commercial import active_referral_invite_predicates
+from app.services.auth_v2 import issue_renewal_reminder_magic_link
+from app.services.mail_delivery import deliver_renewal_reminder_email
 
+EXPECTED_PROTOCOLS = {"wireguard", "amneziawg"}
+MODE = os.environ.get("WG_ACCESS_EXPIRY_MODE", "run")
+if MODE not in {"run", "check"}:
+    raise SystemExit("invalid WG_ACCESS_EXPIRY_MODE")
+
+
+def _fmt(value):
+    return value.isoformat() if value is not None else "NULL"
+
+
+def _validate_slot_mirror(db, *, grant, slot):
+    if slot.expires_at != grant.valid_until:
+        raise DomainV2Error(
+            "expiry mirror drift "
+            f"grant={grant.id} slot={slot.id} "
+            f"grant_until={_fmt(grant.valid_until)} slot_until={_fmt(slot.expires_at)}"
+        )
+
+    profiles = db.execute(
+        select(ConnectionProfile)
+        .where(ConnectionProfile.connection_slot_id == slot.id)
+        .order_by(ConnectionProfile.protocol.asc())
+        .with_for_update()
+    ).scalars().all()
+
+    by_protocol = {profile.protocol: profile for profile in profiles}
+    if set(by_protocol) != EXPECTED_PROTOCOLS:
+        raise DomainV2Error(
+            "configuration protocol pair drift "
+            f"grant={grant.id} slot={slot.id} protocols={sorted(by_protocol)}"
+        )
+
+    for protocol in sorted(EXPECTED_PROTOCOLS):
+        profile = by_protocol[protocol]
+        if profile.access_grant_id != grant.id:
+            raise DomainV2Error(
+                "configuration grant linkage drift "
+                f"grant={grant.id} slot={slot.id} profile={profile.id} protocol={protocol}"
+            )
+        if profile.expires_at != grant.valid_until:
+            raise DomainV2Error(
+                "profile expiry mirror drift "
+                f"grant={grant.id} slot={slot.id} profile={profile.id} protocol={protocol} "
+                f"grant_until={_fmt(grant.valid_until)} profile_until={_fmt(profile.expires_at)}"
+            )
+
+    return profiles
+
+
+def _expire_commercial_state(db, *, grant, now):
+    account = db.execute(
+        select(BillingAccount)
+        .where(BillingAccount.access_grant_id == grant.id)
+        .with_for_update()
+    ).scalar_one_or_none()
+
+    if account is None:
+        return {"account_expired": 0, "referrals_revoked": 0}
+
+    active_referrals = db.execute(
+        select(Invite)
+        .where(*active_referral_invite_predicates(user_id=account.user_id, now=now))
+        .order_by(Invite.created_at.asc(), Invite.id.asc())
+        .with_for_update()
+    ).scalars().all()
+
+    clear_earned_retirement_schedule(db, account=account)
+    account.status = "expired"
+    account.updated_at = now
+    for invite in active_referrals:
+        invite.revoked_at = now
+    db.flush()
+
+    return {
+        "account_expired": 1,
+        "referrals_revoked": len(active_referrals),
+    }
+
+
+def _check_finite_grant_integrity(db):
+    grants = db.execute(
+        select(AccessGrant)
+        .where(AccessGrant.status == "active")
+        .where(AccessGrant.valid_until.is_not(None))
+        .order_by(AccessGrant.valid_until.asc(), AccessGrant.id.asc())
+    ).scalars().all()
+
+    slots_checked = 0
+    for grant in grants:
+        slots = db.execute(
+            select(ConnectionSlot)
+            .where(ConnectionSlot.access_grant_id == grant.id)
+            .where(ConnectionSlot.disabled_at.is_(None))
+            .order_by(ConnectionSlot.created_at.asc(), ConnectionSlot.id.asc())
+        ).scalars().all()
+        for slot in slots:
+            _validate_slot_mirror(db, grant=grant, slot=slot)
+            slots_checked += 1
+
+    return len(grants), slots_checked
+
+
+def _process_due_grant(db, *, grant_id, now):
+    lock_commercial_lifecycle(db)
+    grant = db.execute(
+        select(AccessGrant)
+        .where(AccessGrant.id == grant_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+
+    if (
+        grant is None
+        or grant.status != "active"
+        or grant.valid_until is None
+        or grant.valid_until > now
+    ):
+        return None
+
+    slots = db.execute(
+        select(ConnectionSlot)
+        .where(ConnectionSlot.access_grant_id == grant.id)
+        .where(ConnectionSlot.disabled_at.is_(None))
+        .order_by(ConnectionSlot.created_at.asc(), ConnectionSlot.id.asc())
+        .with_for_update()
+    ).scalars().all()
+
+    grant_slot_details = []
+    grant_slots_retired = 0
+    grant_disable_jobs_created = 0
+    grant_superseded_provision_jobs = 0
+
+    for slot in slots:
+        profiles = _validate_slot_mirror(db, grant=grant, slot=slot)
+        grant_superseded_provision_jobs += terminalize_superseded_provision_jobs(
+            db, profile_ids=[profile.id for profile in profiles], now=now,
+            reason="superseded by access-grant expiry",
+        )
+
+        if all(profile.status == "disabled" for profile in profiles):
+            raise DomainV2Error(
+                "slot terminal-state drift: both profiles disabled while slot remains live "
+                f"grant={grant.id} slot={slot.id}"
+            )
+
+        disable_results = request_configuration_disable(db, slot_id=slot.id)
+        if any(job.status not in {"pending", "running"} for _, job, _ in disable_results):
+            raise DomainV2Error(
+                "configuration disable intent is not actionable "
+                f"grant={grant.id} slot={slot.id}"
+            )
+
+        created_here = sum(int(created) for _, _, created in disable_results)
+        grant_disable_jobs_created += created_here
+        grant_slots_retired += 1
+        grant_slot_details.append(
+            {
+                "connection_slot_id": str(slot.id),
+                "disable_jobs_created": created_here,
+                "protocols": [profile.protocol for profile, _, _ in disable_results],
+            }
+        )
+
+    commercial = _expire_commercial_state(db, grant=grant, now=now)
+
+    grant.status = "expired"
+    grant.updated_at = now
+    record_audit_event(
+        db,
+        event_type="access_grant.expired",
+        actor_kind="system",
+        object_type="access_grant",
+        object_id=str(grant.id),
+        payload={
+            "valid_until": _fmt(grant.valid_until),
+            "expired_at": _fmt(now),
+            "configuration_count": len(slots),
+            "configurations": grant_slot_details,
+        },
+    )
+
+    return {
+        "grant_id": str(grant.id),
+        "valid_until": _fmt(grant.valid_until),
+        "slot_count": len(slots),
+        "slots_retired": grant_slots_retired,
+        "disable_jobs_created": grant_disable_jobs_created,
+        "superseded_provision_jobs": grant_superseded_provision_jobs,
+        "commercial_accounts_expired": commercial["account_expired"],
+        "referrals_revoked": commercial["referrals_revoked"],
+    }
+
+
+# L3B: one serialized local decision per grant; no network calls here.
+MAX_BOUNDARY_TRANSITIONS = 24
+
+
+def _boundary_work_ids(db, *, now):
+    due_grants = list(db.scalars(select(AccessGrant.id).where(
+        AccessGrant.status == "active", AccessGrant.valid_until.is_not(None),
+        AccessGrant.valid_until <= now).order_by(AccessGrant.valid_until, AccessGrant.id)))
+    paid_grants = list(db.scalars(select(BillingAccount.access_grant_id).where(
+        BillingAccount.pending_period_start.is_not(None),
+        BillingAccount.pending_period_start <= now).order_by(BillingAccount.pending_period_start, BillingAccount.id)))
+    return list(dict.fromkeys(paid_grants + due_grants))
+
+
+def _advance_due_grant(db, *, grant_id, now, max_transitions=MAX_BOUNDARY_TRANSITIONS):
+    if not 1 <= max_transitions <= MAX_BOUNDARY_TRANSITIONS:
+        raise ValueError("invalid boundary transition budget")
+    lock_commercial_lifecycle(db)
+    grant = db.get(AccessGrant, grant_id, populate_existing=True, with_for_update=True)
+    account = db.scalar(select(BillingAccount).where(BillingAccount.access_grant_id == grant_id)
+                        .with_for_update().execution_options(populate_existing=True))
+    paid = []
+    earned = []
+    def result(outcome, expired=None):
+        return {"outcome": outcome, "paid": paid, "earned": earned, "expired": expired}
+    if grant is None or grant.status != "active" or grant.valid_until is None:
+        return result("not_due")
+    if account is None:
+        expired = _process_due_grant(db, grant_id=grant_id, now=now)
+        return result("expired" if expired else "not_due", expired)
+    for _ in range(max_transitions):
+        if account.quantity_period_end > now and grant.valid_until > now:
+            return result("covered" if paid or earned else "not_due")
+        # Never change an unresolved payment's frozen account snapshot.
+        if db.scalar(select(BillingPayment.id).where(
+            BillingPayment.billing_account_id == account.id,
+            BillingPayment.status.in_(("created", "pending"))).limit(1)) is not None:
+            return result("settlement_blocked")
+        # Existing purchased-successor path remains the only paid transition authority.
+        if account.pending_period_start is not None and account.pending_period_start <= now:
+            user = db.get(User, account.user_id, populate_existing=True)
+            if (user is None or user.deletion_requested_at is not None
+                    or account.status not in {"active_paid", "trial"}
+                    or account.pending_period_start != account.quantity_period_end
+                    or account.pending_period_end != account.current_period_end
+                    or grant.valid_until != account.current_period_end):
+                return result("review_required")
+            previous_end = account.quantity_period_end
+            transitions = apply_due_quantity_transitions(db, now=now, account_id=account.id)
+            if len(transitions) != 1 or account.quantity_period_end <= previous_end:
+                raise DomainV2Error("paid boundary failed to advance")
+            paid.extend(transitions)
+            continue
+        if grant.valid_until > now:
+            # Inconsistent due quantity boundary without a due paid successor.
+            return result("review_required")
+        decision = apply_one_earned_boundary(db, account_id=account.id, now=now)
+        if decision.outcome == "consumed":
+            earned.append(decision)
+            continue
+        if decision.outcome in {"ineligible", "uncovered"}:
+            expired = _process_due_grant(db, grant_id=grant_id, now=now)
+            return result("expired" if expired else "not_due", expired)
+        if decision.outcome in {"review_required", "settlement_blocked"}:
+            return result(decision.outcome)
+        # Never expire on an unexpected or contradictory decision.
+        return result("review_required")
+    if account.quantity_period_end > now and grant.valid_until > now:
+        return result("covered")
+    return result("catchup_remaining")
+
+
+def _process_boundary_batch(db, *, grant_ids, now, max_transitions=MAX_BOUNDARY_TRANSITIONS):
+    outcomes, failures = [], []
+    for grant_id in grant_ids:
+        try:
+            result = _advance_due_grant(db, grant_id=grant_id, now=now, max_transitions=max_transitions)
+            db.commit()
+            outcomes.append((grant_id, result))
+        except Exception as exc:
+            db.rollback()
+            # Do not publish restored user data or SQL parameters.
+            failures.append((grant_id, type(exc).__name__))
+    return outcomes, failures
+
+
+# No new settlement state machine: reuse the existing authoritative provider GET
+# and frozen calculation. Only ordinary manual Commercial accounts at a due
+# boundary; never create/cancel a charge or alter access on provider uncertainty.
+SETTLEMENT_MAX_LOOKUPS = 8
+SETTLEMENT_ESCALATE_SECONDS = 15 * 60
+SETTLEMENT_CRITICAL_SECONDS = 24 * 60 * 60
+
+
+def _settlement_report_line(grant_id, status, age_seconds, escalate):
+    # Owner-approved diagnostic thresholds measured from the blocked service
+    # period boundary. Neither threshold authorizes expiry, cancellation, a
+    # fabricated extension, another charge, or consumption of earned credit.
+    severity = "INFO"
+    action = "none"
+    if escalate:
+        severity = "CRITICAL" if age_seconds >= SETTLEMENT_CRITICAL_SECONDS else "WARNING"
+        action = "manual_review" if severity == "CRITICAL" else "operator_warning"
+    return (f"BOUNDARY_SETTLEMENT grant={grant_id} status={status} "
+            f"age_seconds={age_seconds} escalate={str(escalate).lower()} "
+            f"severity={severity} action={action}")
+
+
+def _reconcile_blocked_boundaries(db, *, outcomes, now, max_lookups=SETTLEMENT_MAX_LOOKUPS):
+    if not 1 <= max_lookups <= SETTLEMENT_MAX_LOOKUPS:
+        raise ValueError("invalid settlement lookup budget")
+    blocked = sorted({gid for gid, result in outcomes if result["outcome"] == "settlement_blocked"}, key=str)
+    if not blocked:
+        return [], [], False
+    # Rotate bounded batches across timer windows, with no new persistent queue.
+    # All blocked grants receive a status each pass, even if not selected.
+    offset = (int(now.timestamp()) // 300 * max_lookups) % len(blocked)
+    selected = set((blocked[offset:] + blocked[:offset])[:max_lookups])
+    retry, reports = [], []
+    wake = False
+    for gid in blocked:
+        age = 0
+        try:
+            row = db.execute(select(BillingAccount.id, BillingAccount.quantity_period_end,
+                BillingAccount.billing_mode, BillingAccount.status, BillingOffer.code,
+                BillingAccount.user_id).join(BillingOffer, BillingOffer.id == BillingAccount.offer_id)
+                .where(BillingAccount.access_grant_id == gid)).one_or_none()
+            if row is None:
+                db.rollback(); retry.append(gid); continue
+            aid, boundary, mode, state, offer_code, uid = row
+            age = max(0, int((now - boundary).total_seconds()))
+            user = db.get(User, uid, populate_existing=True)
+            review = db.scalar(select(AccessGrant.id).join(Plan, Plan.id == AccessGrant.plan_id)
+                .where(AccessGrant.user_id == uid, Plan.code == "yookassa-review").limit(1))
+            eligible = (mode == "manual" and state in {"active_paid", "trial"}
+                and offer_code == "commercial-rub-v1" and boundary <= now
+                and user is not None and user.deletion_requested_at is None and review is None)
+            rows = list(db.execute(select(BillingPayment.id, BillingPayment.provider_payment_id)
+                .where(BillingPayment.billing_account_id == aid,
+                    BillingPayment.status.in_(("created", "pending"))).order_by(BillingPayment.id).limit(2)))
+            # End read transaction before network I/O; reconcile_payment itself
+            # fetches provider truth BEFORE the shared lifecycle lock.
+            db.rollback()
+            if not rows:
+                retry.append(gid); status = "already_resolved"
+            elif not eligible:
+                status = "outside_manual_commercial_scope"
+            elif len(rows) != 1:
+                status = "multiple_inflight_review"
+            elif not rows[0][1]:
+                status = "unbound_intent_review"
+            elif gid not in selected:
+                status = "lookup_budget_deferred"
+            else:
+                reconciled = reconcile_payment(db, payment_id=rows[0][0])
+                terminal = reconciled.payment.status in {"succeeded", "canceled"}
+                created = reconciled.configuration is not None
+                status = ("provider_" + reconciled.payment.status) if terminal else "provider_pending"
+                db.commit()
+                wake = wake or created
+                if terminal:
+                    retry.append(gid)
+            reports.append((gid, status, age, age >= SETTLEMENT_ESCALATE_SECONDS and gid not in retry))
+        except Exception as exc:
+            db.rollback()
+            reports.append((gid, "lookup_error_" + type(exc).__name__, age, age >= SETTLEMENT_ESCALATE_SECONDS))
+    return retry, reports, wake
+
+
+def _boundary_needs_wake(outcomes):
+    return any(any(bool(item.agent_wakeup_needed) for item in r["paid"] + r["earned"])
+        or (r["expired"] is not None and bool(r["expired"]["slots_retired"])) for _, r in outcomes)
+
+
+def _process_due_with_settlement(db, *, grant_ids, now):
+    # Commit and wake for unaffected users BEFORE contacting payment provider.
+    outcomes, failures = _process_boundary_batch(db, grant_ids=grant_ids, now=now)
+    if _boundary_needs_wake(outcomes):
+        trigger_wg_access_agent_best_effort()
+    retry, reports, wake = _reconcile_blocked_boundaries(db, outcomes=outcomes, now=now)
+    retried, retry_failures = _process_boundary_batch(db, grant_ids=retry, now=now)
+    # A failed retry keeps the original blocked outcome visible; committed
+    # terminal payment truth is never undone by a subsequent boundary error.
+    replaced = {gid for gid, _ in retried}
+    outcomes = [(gid, r) for gid, r in outcomes if gid not in replaced] + retried
+    if wake or _boundary_needs_wake(retried):
+        trigger_wg_access_agent_best_effort()
+    return outcomes, failures + retry_failures, reports
+
+
+def _due_quantity_transition_ids(db, *, now):
+    return db.execute(
+        select(BillingAccount.id)
+        .where(BillingAccount.pending_period_start.is_not(None))
+        .where(BillingAccount.pending_period_start <= now)
+        .order_by(BillingAccount.pending_period_start.asc(), BillingAccount.id.asc())
+    ).scalars().all()
+
+
+RENEWAL_REMINDER_WINDOW = timedelta(days=3)
+RENEWAL_REMINDER_TTL_SECONDS = 7 * 24 * 60 * 60
+RENEWAL_REMINDER_EVENT = "billing.renewal_reminder.sent"
+
+
+def _renewal_reminder_marker(account):
+    return f"{account.id}:{account.current_period_end.isoformat()}"
+
+
+def _eligible_renewal_reminder_accounts(db, *, now):
+    return db.execute(
+        select(BillingAccount)
+        .where(BillingAccount.status == "active_paid")
+        .where(BillingAccount.current_period_end > now)
+        .where(BillingAccount.current_period_end <= now + RENEWAL_REMINDER_WINDOW)
+        .order_by(BillingAccount.current_period_end.asc(), BillingAccount.id.asc())
+    ).scalars().all()
+
+
+def _renewal_reminder_already_sent(db, *, account):
+    marker = _renewal_reminder_marker(account)
+    return db.execute(
+        select(AuditEvent.id).where(
+            AuditEvent.event_type == RENEWAL_REMINDER_EVENT,
+            AuditEvent.object_type == "billing_account_period",
+            AuditEvent.object_id == marker,
+        )
+    ).scalar_one_or_none() is not None
+
+
+def _send_due_renewal_reminders(db, *, now):
+    sent = 0
+    skipped_unpaid = 0
+    failures = []
+    accounts = _eligible_renewal_reminder_accounts(db, now=now)
+    for account in accounts:
+        try:
+            if _renewal_reminder_already_sent(db, account=account):
+                db.rollback()
+                continue
+            if not current_quantity_period_is_paid(db, account=account, now=now):
+                db.rollback()
+                skipped_unpaid += 1
+                continue
+            user = db.get(User, account.user_id)
+            if user is None or user.email_verified_at is None or user.deletion_requested_at is not None:
+                raise DomainV2Error(f"renewal reminder user unavailable account={account.id}")
+            issued = issue_renewal_reminder_magic_link(
+                db,
+                user=user,
+                ttl_seconds=RENEWAL_REMINDER_TTL_SECONDS,
+                request_id=f"renewal-reminder:{account.id}:{account.current_period_end.isoformat()}",
+            )
+            if issued.row is None or issued.token is None:
+                raise DomainV2Error(f"renewal reminder magic link unavailable account={account.id}")
+            deliver_renewal_reminder_email(
+                to_email=user.email,
+                token=issued.token,
+                period_end=account.current_period_end,
+            )
+            record_audit_event(
+                db,
+                event_type=RENEWAL_REMINDER_EVENT,
+                actor_kind="system",
+                actor_user_id=user.id,
+                object_type="billing_account_period",
+                object_id=_renewal_reminder_marker(account),
+                payload={
+                    "billing_account_id": str(account.id),
+                    "current_period_end": account.current_period_end.isoformat(),
+                    "magic_link_expires_at": issued.row.expires_at.isoformat(),
+                },
+            )
+            db.commit()
+            sent += 1
+            print(
+                "RENEWAL_REMINDER_SENT="
+                f"account={account.id} period_end={account.current_period_end.isoformat()}"
+            )
+        except Exception as exc:
+            db.rollback()
+            failures.append((str(account.id), type(exc).__name__, str(exc)))
+    return len(accounts), sent, skipped_unpaid, failures
+
+
+def main():
+    now = datetime.now(timezone.utc)
+    db = SessionLocal()
+    try:
+        if MODE == "check":
+            finite_grants, finite_slots = _check_finite_grant_integrity(db)
+            due_quantity_ids = _due_quantity_transition_ids(db, now=now)
+            renewal_candidates = _eligible_renewal_reminder_accounts(db, now=now)
+            db.rollback()
+            print(f"FINITE_ACTIVE_GRANTS={finite_grants}")
+            print(f"FINITE_ACTIVE_SLOTS_CHECKED={finite_slots}")
+            print(f"DUE_QUANTITY_TRANSITIONS={len(due_quantity_ids)}")
+            print(f"RENEWAL_REMINDER_CANDIDATES={len(renewal_candidates)}")
+
+        due_ids = db.execute(
+            select(AccessGrant.id)
+            .where(AccessGrant.status == "active")
+            .where(AccessGrant.valid_until.is_not(None))
+            .where(AccessGrant.valid_until <= now)
+            .order_by(AccessGrant.valid_until.asc(), AccessGrant.id.asc())
+        ).scalars().all()
+        db.rollback()
+        print(f"DUE_ACTIVE_GRANTS={len(due_ids)}")
+        if MODE == "check":
+            print("RESULT=PASS_DOMAIN_V2_EXPIRY_CHECK")
+            return 0
+
+        work_ids = _boundary_work_ids(db, now=now)
+        db.rollback()
+        outcomes, boundary_failures, settlement_reports = _process_due_with_settlement(db, grant_ids=work_ids, now=now)
+        for gid, status, age, escalate in settlement_reports:
+            print(_settlement_report_line(gid, status, age, escalate), file=sys.stderr)
+        failures = [(str(gid), typ, "boundary transaction rolled back") for gid, typ in boundary_failures]
+        paid = [item for _, result in outcomes for item in result["paid"]]
+        earned = [item for _, result in outcomes for item in result["earned"]]
+        expired = [result["expired"] for _, result in outcomes if result["expired"] is not None]
+        quantity_transitions_applied = len(paid)
+        quantity_configurations_created = sum(int(item.configurations_created) for item in paid)
+        quantity_retirements_requested = sum(int(item.retirements_requested) for item in paid + earned)
+        grants_expired = len(expired)
+        slots_retired = sum(item["slots_retired"] for item in expired)
+        disable_jobs_created = sum(item["disable_jobs_created"] for item in expired)
+        superseded_provision_jobs = sum(item["superseded_provision_jobs"] for item in expired)
+        commercial_accounts_expired = sum(item["commercial_accounts_expired"] for item in expired)
+        referrals_revoked = sum(item["referrals_revoked"] for item in expired)
+        for item in paid:
+            print("QUANTITY_TRANSITION=" f"{item.account_id} quantity={item.quantity_before}->{item.quantity_after} " f"created={item.configurations_created} retirements={item.retirements_requested}")
+        for item in expired:
+            print("EXPIRED_GRANT=" f"{item['grant_id']} configurations={item['slot_count']} " f"valid_until={item['valid_until']}")
+        print(f"EARNED_TRANSITIONS_APPLIED={len(earned)}")
+        blocked = [(gid, result["outcome"]) for gid, result in outcomes if result["outcome"] in {"settlement_blocked", "review_required", "catchup_remaining"}]
+        for gid, reason in blocked:
+            print(f"BOUNDARY_DEFERRED grant={gid} reason={reason}", file=sys.stderr)
+        print(f"BOUNDARY_DEFERRED_COUNT={len(blocked)}")
+
+        # All local entitlement decisions are committed before external I/O.
+        prepayment_receipts_settled = 0
+        fiscal_failed = False
+        try:
+            prepayment_receipts_settled = settle_due_prepayment_receipts(db, now=now)
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            fiscal_failed = True
+            print(f"PREPAYMENT_RECEIPT_FAILURE type={type(exc).__name__}", file=sys.stderr)
+        renewal_candidates = renewal_reminders_sent = renewal_reminders_skipped_unpaid = 0
+        renewal_failures = []
+        try:
+            (renewal_candidates, renewal_reminders_sent, renewal_reminders_skipped_unpaid, renewal_failures) = _send_due_renewal_reminders(db, now=now)
+        except Exception as exc:
+            db.rollback()
+            renewal_failures.append(("batch", type(exc).__name__, "reminder batch failed"))
+
+        print(f"QUANTITY_TRANSITIONS_APPLIED={quantity_transitions_applied}")
+        print(f"PREPAYMENT_RECEIPTS_SETTLED={prepayment_receipts_settled}")
+        print(f"QUANTITY_CONFIGURATIONS_CREATED={quantity_configurations_created}")
+        print(f"QUANTITY_RETIREMENTS_REQUESTED={quantity_retirements_requested}")
+        print(f"GRANTS_EXPIRED={grants_expired}")
+        print(f"SLOTS_RETIREMENT_REQUESTED={slots_retired}")
+        print(f"DISABLE_JOBS_CREATED={disable_jobs_created}")
+        print(f"SUPERSEDED_PROVISION_JOBS={superseded_provision_jobs}")
+        print(f"COMMERCIAL_ACCOUNTS_EXPIRED={commercial_accounts_expired}")
+        print(f"REFERRALS_REVOKED={referrals_revoked}")
+        print(f"RENEWAL_REMINDER_CANDIDATES={renewal_candidates}")
+        print(f"RENEWAL_REMINDERS_SENT={renewal_reminders_sent}")
+        print(f"RENEWAL_REMINDERS_SKIPPED_UNPAID={renewal_reminders_skipped_unpaid}")
+        print(f"RENEWAL_REMINDER_FAILURES={len(renewal_failures)}")
+        for account_id, exc_type, message in renewal_failures:
+            print(f"RENEWAL_REMINDER_FAILURE account={account_id} type={exc_type} detail={message}", file=sys.stderr)
+        print(f"EXPIRY_FAILURES={len(failures)}")
+        for grant_id, exc_type, message in failures:
+            print(f"EXPIRY_FAILURE grant={grant_id} type={exc_type} detail={message}", file=sys.stderr)
+        if renewal_failures or failures or blocked or fiscal_failed:
+            print("RESULT=FAIL_DOMAIN_V2_EXPIRY")
+            return 1
+        print("RESULT=PASS_DOMAIN_V2_EXPIRY")
+        return 0
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 PY
 } 9>"$LOCK" 2>&1 | tee -a "$out"
