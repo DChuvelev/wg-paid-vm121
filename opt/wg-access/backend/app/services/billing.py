@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
+import hashlib
+import json
 import uuid
 
 from sqlalchemy import select
@@ -16,6 +18,7 @@ from app.models import (
     AccessGrantProtocolLimit,
     AuditEvent,
     BillingAccount,
+    BillingEarnedQuantityOp,
     BillingOffer,
     BillingPayment,
     BillingScheduledRetirement,
@@ -24,8 +27,8 @@ from app.models import (
     User,
 )
 from app.services.commercial_transaction import lock_commercial_lifecycle, require_commercial_lifecycle_lock
-from app.services.referral_ledger import activation_cutoff, record_qualified_grant
-from app.models import Invite, InviteRedemption, ReferralAttribution, Plan
+from app.services.referral_ledger import activation_cutoff, record_qualified_grant, oldest_available_grant, utc_point
+from app.models import Invite, InviteRedemption, ReferralAttribution, ReferralMonthConsumption, Plan
 from app.services.domain_v2 import (
     ConfigurationRequestResult,
     DomainV2Error,
@@ -344,6 +347,24 @@ def _calculation_line(
     }
 
 
+def ordinary_renewal_covered_by_credit(
+    db: Session, *, account: BillingAccount, now: datetime
+) -> bool:
+    """Read-only rule shared by intent creation and Access capability projection.
+
+    New ordinary advance payments must not displace a banked month. Only
+    already-earned credits count, not future awards. Existing frozen payment
+    intents are resolved separately and are never repriced by this predicate.
+    Caller of a mutation holds the common Commercial Lifecycle guard.
+    """
+    point = utc_point(now)
+    if (account.status != "active_paid" or account.cancel_at_period_end
+            or account.pending_slot_quantity is not None
+            or not account.quantity_period_start <= point < account.quantity_period_end):
+        return False
+    return oldest_available_grant(db, account_id=account.id, at=point) is not None
+
+
 def prepare_manual_payment_intent(
     db: Session,
     *,
@@ -389,6 +410,8 @@ def prepare_manual_payment_intent(
     action = str(action or "renew").strip().casefold()
     if action not in {"renew", "add_now", "top_up_next"}:
         raise BillingConflict("unsupported commercial payment action")
+    if action == "renew" and ordinary_renewal_covered_by_credit(db, account=account, now=point):
+        raise BillingConflict("the next commercial month is covered by an earned credit")
     selected_existing = list(retire_configuration_ids or [])
     selected_new_ordinals = [int(value) for value in (retire_new_configuration_ordinals or [])]
     if len(set(selected_new_ordinals)) != len(selected_new_ordinals):
@@ -397,6 +420,13 @@ def prepare_manual_payment_intent(
     target_q = current_q if target_quantity is None else int(target_quantity)
     _monthly_amount_kopeks(offer, target_q)  # quantity range authority
 
+    earned_schedule = [r for r in _scheduled_retirement_rows(db, account=account) if r.period_source == "earned"]
+    if earned_schedule and (action != "renew" or account.status != "active_paid"
+            or account.pending_slot_quantity is not None or apply_now
+            or any(r.effective_at != account.quantity_period_end for r in earned_schedule)
+            or target_q != current_q-len(earned_schedule)
+            or set(selected_existing) != {r.connection_slot_id for r in earned_schedule}):
+        raise BillingConflict("confirm the scheduled earned decrease or cancel/reselect it before payment")
     expected = _account_snapshot(account)
     lines: list[dict[str, object]] = []
     planned_new_ids: list[uuid.UUID] = []
@@ -861,7 +891,7 @@ def scheduled_retirement_configuration_ids(
     *,
     account: BillingAccount,
 ) -> list[uuid.UUID]:
-    return [row.connection_slot_id for row in _scheduled_retirement_rows(db, account=account, for_update=False)]
+    return [row.connection_slot_id for row in _scheduled_retirement_rows(db, account=account, for_update=False) if row.period_source == "paid"]
 
 
 def _replace_scheduled_retirements(
@@ -871,7 +901,10 @@ def _replace_scheduled_retirements(
     selected_ids: list[uuid.UUID],
     effective_at: datetime | None,
     now: datetime,
+    period_source: str = "paid",
 ) -> None:
+    if period_source not in {"paid", "earned"}:
+        raise BillingConflict("invalid retirement source")
     rows = _scheduled_retirement_rows(db, account=account)
     for row in rows:
         db.delete(row)
@@ -887,6 +920,7 @@ def _replace_scheduled_retirements(
                 billing_account_id=account.id,
                 connection_slot_id=slot_id,
                 effective_at=effective_at,
+                period_source=period_source,
                 created_at=now,
             )
         )
@@ -1553,19 +1587,46 @@ class QuantityTransitionResult:
     agent_wakeup_needed: bool
 
 
+def _request_quantity_retirements(db: Session, *, account: BillingAccount, grant: AccessGrant,
+                                  selected_ids: list[uuid.UUID], before: int, after: int) -> int:
+    _validate_retirement_selection(db, account=account, selected_ids=selected_ids,
+                                   required_count=before-after)
+    jobs = 0
+    for slot_id in selected_ids:
+        try:
+            results = request_configuration_disable(db, slot_id=slot_id)
+        except DomainV2Error as exc:
+            raise BillingConflict("scheduled Configuration cannot be retired") from exc
+        if any(job.status not in {"pending", "running"} for _, job, _ in results):
+            raise BillingConflict("scheduled retirement is not actionable")
+        jobs += sum(int(created) for _, _, created in results)
+    _set_mirrored_configuration_limit(db, grant_id=grant.id, quantity=after)
+    return jobs
+
+
+def clear_earned_retirement_schedule(db: Session, *, account: BillingAccount) -> None:
+    for row in _scheduled_retirement_rows(db, account=account):
+        if row.period_source == "earned":
+            db.delete(row)
+    db.flush()
+
+
 def apply_due_quantity_transitions(
     db: Session,
     *,
     now: datetime | None = None,
+    account_id: uuid.UUID | None = None,
 ) -> list[QuantityTransitionResult]:
     lock_commercial_lifecycle(db)
     point = now or utcnow()
+    scope = () if account_id is None else (BillingAccount.id == account_id,)
     account_ids = list(
         db.execute(
             select(BillingAccount.id)
             .where(
                 BillingAccount.pending_period_start.is_not(None),
                 BillingAccount.pending_period_start <= point,
+                *scope,
             )
             .order_by(BillingAccount.pending_period_start.asc(), BillingAccount.id.asc())
         ).scalars().all()
@@ -1605,27 +1666,17 @@ def apply_due_quantity_transitions(
         after = int(account.pending_slot_quantity)
         _monthly_amount_kopeks(offer, after)
         scheduled = _scheduled_retirement_rows(db, account=account)
+        if any(row.period_source != "paid" or row.effective_at != account.pending_period_start for row in scheduled):
+            raise BillingConflict("paid retirement schedule requires review")
         selected_ids = [row.connection_slot_id for row in scheduled]
         created_count = 0
         retirement_jobs = 0
         wakeup = False
 
         if after < before:
-            if len(selected_ids) != before - after:
-                raise BillingConflict(
-                    f"due quantity decrease lacks exact retirement targets for account {account.id}"
-                )
-            eligible = set(_active_slot_ids(db, account=account))
-            if any(slot_id not in eligible for slot_id in selected_ids):
-                raise BillingConflict("scheduled retirement target is no longer an active Configuration")
-            for slot_id in selected_ids:
-                try:
-                    disable_results = request_configuration_disable(db, slot_id=slot_id)
-                except DomainV2Error as exc:
-                    raise BillingConflict("scheduled Configuration cannot be retired") from exc
-                retirement_jobs += sum(int(created) for _, _, created in disable_results)
-                wakeup = True
-            _set_mirrored_configuration_limit(db, grant_id=grant.id, quantity=after)
+            retirement_jobs = _request_quantity_retirements(db, account=account, grant=grant,
+                selected_ids=selected_ids, before=before, after=after)
+            wakeup = True
         elif after > before:
             if selected_ids:
                 raise BillingConflict("quantity increase cannot have scheduled retirement targets")
@@ -1682,3 +1733,319 @@ def apply_due_quantity_transitions(
             )
         )
     return results
+
+
+@dataclass(frozen=True)
+class EarnedBoundaryResult:
+    # Prototype: caller must distinguish review/settlement from uncovered.
+    outcome: str
+    boundary: datetime | None = None
+    period_end: datetime | None = None
+    consumed_grant_id: uuid.UUID | None = None
+    retirements_requested: int = 0
+    agent_wakeup_needed: bool = False
+
+
+def apply_one_earned_boundary(
+    db: Session, *, account_id: uuid.UUID, now: datetime
+) -> EarnedBoundaryResult:
+    """L3A primitive for a stable-quantity, already entitled Commercial account.
+
+    No commit, provider call, timer integration, expiry, or agent wakeup here.
+    Caller owns transaction; one boundary only. `review_required` and
+    `settlement_blocked` are NOT permission to expire or skip the boundary.
+    Paid successor is handled by the existing paid transition function.
+    """
+    point = utc_point(now)
+    lock_commercial_lifecycle(db)
+    account = db.get(BillingAccount, account_id, populate_existing=True, with_for_update=True)
+    if account is None or account.status not in {"active_paid", "trial"}:
+        return EarnedBoundaryResult("ineligible")
+    b = utc_point(account.quantity_period_end)
+    if b > point:
+        return EarnedBoundaryResult("not_due", b)
+    user = db.get(User, account.user_id, populate_existing=True)
+    grant = db.get(AccessGrant, account.access_grant_id, populate_existing=True, with_for_update=True)
+    offer = db.get(BillingOffer, account.offer_id, populate_existing=True)
+    if user is None or user.deletion_requested_at is not None or grant is None or grant.status != "active":
+        return EarnedBoundaryResult("ineligible", b)
+    if (offer is None or not offer.active or offer.code != "commercial-rub-v1"
+            or grant.user_id != user.id or grant.plan_id != offer.plan_id
+            or account.billing_mode != "manual"):
+        return EarnedBoundaryResult("review_required", b)
+    if db.scalar(select(AccessGrant.id).join(Plan, Plan.id == AccessGrant.plan_id).where(
+            AccessGrant.user_id == user.id, Plan.code == "yookassa-review").limit(1)) is not None:
+        return EarnedBoundaryResult("ineligible", b)
+    if db.scalar(select(BillingPayment.id).where(BillingPayment.billing_account_id == account.id,
+            BillingPayment.status.in_(("created", "pending"))).limit(1)) is not None:
+        return EarnedBoundaryResult("settlement_blocked", b)
+    if account.pending_slot_quantity is not None:
+        if account.pending_period_start != b or account.pending_period_end != account.current_period_end:
+            return EarnedBoundaryResult("review_required", b)
+        return EarnedBoundaryResult("paid_successor", b)
+    if account.status != "active_paid" or account.cancel_at_period_end:
+        return EarnedBoundaryResult("ineligible", b)
+    if account.pending_period_start is not None or account.pending_period_end is not None:
+        return EarnedBoundaryResult("review_required", b)
+    if account.current_period_end != b or grant.valid_until != b or grant.valid_from > account.quantity_period_start:
+        return EarnedBoundaryResult("review_required", b)
+    credit = oldest_available_grant(db, account_id=account.id, at=b)
+    if credit is None:
+        return EarnedBoundaryResult("uncovered", b)
+    if credit.inviter_user_id != user.id:
+        return EarnedBoundaryResult("review_required", b)
+    # New earned period is allowed only after an exact continuous paid or earned period.
+    start = account.quantity_period_start
+    previous_earned = db.scalar(select(ReferralMonthConsumption).where(
+        ReferralMonthConsumption.billing_account_id == account.id,
+        ReferralMonthConsumption.period_start == start,
+        ReferralMonthConsumption.period_end == b))
+    paid_rows = list(db.scalars(select(BillingPayment).where(
+        BillingPayment.billing_account_id == account.id, BillingPayment.status == "succeeded",
+        BillingPayment.target_period_start < b, BillingPayment.target_period_end > start)))
+    if previous_earned is not None:
+        if paid_rows:
+            return EarnedBoundaryResult("review_required", b)
+    elif not any(p.target_period_start == start and p.target_period_end == b
+                 and p.succeeded_at is not None and p.succeeded_at <= b
+                 and _referral_payment_shape(p, offer) == "full" for p in paid_rows):
+        return EarnedBoundaryResult("review_required", b)
+    end = add_calendar_month(b)
+    if db.scalar(select(BillingPayment.id).where(
+        BillingPayment.billing_account_id == account.id, BillingPayment.status == "succeeded",
+        BillingPayment.target_period_start < end, BillingPayment.target_period_end > b).limit(1)) is not None:
+        return EarnedBoundaryResult("review_required", b)
+    if db.scalar(select(ReferralMonthConsumption.grant_id).where(
+        ReferralMonthConsumption.billing_account_id == account.id,
+        ReferralMonthConsumption.period_start < end, ReferralMonthConsumption.period_end > b).limit(1)) is not None:
+        return EarnedBoundaryResult("review_required", b)
+    scheduled = _scheduled_retirement_rows(db, account=account)
+    if any(row.period_source != "earned" or row.effective_at != b for row in scheduled):
+        return EarnedBoundaryResult("review_required", b)
+    if scheduled and previous_earned is None:
+        return EarnedBoundaryResult("review_required", b)
+    slots, profiles = _active_configuration_rows(db, account=account)
+    q = int(account.slot_quantity)
+    if not (1 <= q <= 3) or len(slots) != q or len(profiles) != 2*q:
+        return EarnedBoundaryResult("review_required", b)
+    if any(slot.expires_at != b for slot in slots):
+        return EarnedBoundaryResult("review_required", b)
+    by_slot = {slot.id: set() for slot in slots}
+    for profile in profiles:
+        if (profile.connection_slot_id not in by_slot or profile.expires_at != b
+                or profile.status not in {"active", "provisioning"}):
+            return EarnedBoundaryResult("review_required", b)
+        by_slot[profile.connection_slot_id].add(profile.protocol)
+    if any(protocols != {"wireguard", "amneziawg"} for protocols in by_slot.values()):
+        return EarnedBoundaryResult("review_required", b)
+    limits = list(db.scalars(select(AccessGrantProtocolLimit).where(AccessGrantProtocolLimit.access_grant_id == grant.id)))
+    if {r.protocol: r.profile_limit for r in limits} != {"wireguard": q, "amneziawg": q}:
+        return EarnedBoundaryResult("review_required", b)
+    selected_ids = [row.connection_slot_id for row in scheduled]
+    after = q - len(selected_ids)
+    if after < 1 or any(slot_id not in by_slot for slot_id in selected_ids):
+        return EarnedBoundaryResult("review_required", b)
+    # Keep the existing expiry mirror until both disable ACKs settle. Retirement
+    # intent and the new limit, not a second expiry mechanism, control removal.
+    _extend_live_mirror(db, account=account, grant=grant, period_end=end)
+    if selected_ids:
+        _request_quantity_retirements(db, account=account, grant=grant,
+            selected_ids=selected_ids, before=q, after=after)
+        account.slot_quantity = after
+        for row in scheduled:
+            db.delete(row)
+    account.quantity_period_start = b
+    account.quantity_period_end = end
+    account.current_period_start = b
+    account.current_period_end = end
+    account.updated_at = point
+    db.add(ReferralMonthConsumption(grant_id=credit.id, billing_account_id=account.id,
+        period_start=b, period_end=end, consumed_at=point))
+    record_audit_event(db, event_type="billing.referral_month.consumed", actor_kind="system",
+        actor_user_id=user.id, object_type="billing_account", object_id=str(account.id),
+        payload={"grant_id": str(credit.id), "period_start": _iso(b), "period_end": _iso(end),
+                 "quantity_before": q, "quantity_after": after, "retirement_ids": [str(x) for x in selected_ids]})
+    db.flush()
+    return EarnedBoundaryResult("consumed", b, end, credit.id, len(selected_ids), bool(selected_ids))
+
+
+# L3C: paid and earned quantities use the same paired provisioning/mirror authority.
+def _current_earned_consumption(db: Session, *, account: BillingAccount, point: datetime):
+    if (account.status != "active_paid"
+            or not account.quantity_period_start <= point < account.quantity_period_end):
+        return None
+    return db.scalar(select(ReferralMonthConsumption).where(
+        ReferralMonthConsumption.billing_account_id == account.id,
+        ReferralMonthConsumption.period_start == account.quantity_period_start,
+        ReferralMonthConsumption.period_end == account.quantity_period_end))
+
+
+def increase_earned_quantity(
+    db: Session, *, user: User, idempotency_key: str, target_quantity: int,
+    future_choice: str | None = None,
+    retire_configuration_ids: list[uuid.UUID] | None = None,
+    retire_new_configuration_ordinals: list[int] | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """One local transaction, with no external I/O or new cash obligation.
+
+    Paid successor quantity remains immutable. Scheduled earned decreases are
+    introduced separately, never disguised as a purchased next period.
+    Caller owns commit and post-commit agent wakeup.
+    """
+    point = utc_point(now or utcnow())
+    key = validate_idempotence_key(idempotency_key)
+    account, offer, grant = _commercial_account_for_user(db, user=user, for_update=True)
+    selected = list(retire_configuration_ids or [])
+    ordinals = list(retire_new_configuration_ordinals or [])
+    if (type(target_quantity) is not int or len(selected) > 3 or len(ordinals) > 3
+            or any(not isinstance(x, uuid.UUID) for x in selected)
+            or any(type(x) is not int for x in ordinals)
+            or len(set(selected)) != len(selected) or len(set(ordinals)) != len(ordinals)
+            or future_choice not in {None, "keep_paid"}):
+        raise BillingConflict("invalid earned quantity request")
+    request_hash = hashlib.sha256(json.dumps({
+        "target_quantity": target_quantity, "future_choice": future_choice,
+        "retire_configuration_ids": sorted(str(x) for x in selected),
+        "retire_new_configuration_ordinals": sorted(ordinals),
+    }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    previous = db.get(BillingEarnedQuantityOp, (account.id, key))
+    if previous is not None:
+        if previous.request_hash != request_hash:
+            raise BillingConflict("Idempotency-Key already has a different earned quantity request")
+        return dict(previous.result_json)
+    if (offer.code != "commercial-rub-v1" or account.billing_mode != "manual"
+            or grant.status != "active" or grant.valid_from > point or grant.valid_until is None
+            or grant.valid_until <= point or account.cancel_at_period_end
+            or db.scalar(select(AccessGrant.id).join(Plan, Plan.id == AccessGrant.plan_id).where(
+                AccessGrant.user_id == user.id, Plan.code == "yookassa-review").limit(1)) is not None):
+        raise BillingConflict("active commercial earned access is required")
+    if _current_earned_consumption(db, account=account, point=point) is None:
+        raise BillingConflict("current quantity period is not earned")
+    if db.scalar(select(BillingPayment.id).where(
+        BillingPayment.billing_account_id == account.id, BillingPayment.status == "succeeded",
+        BillingPayment.target_period_start < account.quantity_period_end,
+        BillingPayment.target_period_end > account.quantity_period_start).limit(1)) is not None:
+        raise BillingConflict("earned and paid period overlap requires review")
+    _ensure_no_other_inflight_payment(db, account=account)
+    before = int(account.slot_quantity)
+    if not 1 <= before < target_quantity <= 3:
+        raise BillingConflict("earned quantity must increase within the 1-3 device limit")
+    _monthly_amount_kopeks(offer, target_quantity)
+    # Validate the existing mirror before changing it; do not repair drift silently.
+    slots, profiles = _active_configuration_rows(db, account=account)
+    by_slot = {slot.id: set() for slot in slots}
+    if (len(slots) != before or len(profiles) != 2 * before
+            or grant.valid_until != account.current_period_end
+            or any(slot.expires_at != grant.valid_until for slot in slots)):
+        raise BillingConflict("commercial configuration mirror requires review")
+    for profile in profiles:
+        if (profile.connection_slot_id not in by_slot or profile.expires_at != grant.valid_until
+                or profile.status not in {"active", "provisioning"}):
+            raise BillingConflict("commercial configuration mirror requires review")
+        by_slot[profile.connection_slot_id].add(profile.protocol)
+    if any(v != {"wireguard", "amneziawg"} for v in by_slot.values()):
+        raise BillingConflict("commercial configuration mirror requires review")
+    if mirrored_configuration_limit(db, grant_id=grant.id, for_update=True) != before:
+        raise BillingConflict("commercial configuration limit requires review")
+    scheduled = _scheduled_retirement_rows(db, account=account)
+    if any(row.period_source == "earned" for row in scheduled):
+        raise BillingConflict("cancel or reselect the earned decrease before adding devices")
+    pending = account.pending_slot_quantity
+    if pending is None:
+        if (scheduled or account.pending_period_start is not None or account.pending_period_end is not None
+                or account.current_period_end != account.quantity_period_end):
+            raise BillingConflict("unrecognized retirement or period state requires review")
+    else:
+        if (account.pending_period_start != account.quantity_period_end
+                or account.pending_period_end != account.current_period_end
+                or not 1 <= int(pending) <= 3):
+            raise BillingConflict("paid successor requires review")
+        if len(scheduled) != max(0, before - int(pending)) or any(
+            row.effective_at != account.pending_period_start or row.connection_slot_id not in by_slot
+            for row in scheduled):
+            raise BillingConflict("paid successor retirement selection requires review")
+        paid = list(db.scalars(select(BillingPayment).where(
+            BillingPayment.billing_account_id == account.id, BillingPayment.status == "succeeded",
+            BillingPayment.target_period_start == account.pending_period_start,
+            BillingPayment.target_period_end == account.pending_period_end)))
+        if not any(_referral_payment_shape(payment, offer) == "full" for payment in paid):
+            raise BillingConflict("paid successor is not supported by a full payment")
+    planned = [uuid.uuid4() for _ in range(target_quantity - before)]
+    if any(not 1 <= i <= len(planned) for i in ordinals):
+        raise BillingConflict("new Configuration retirement ordinal is outside the add set")
+    retirement_ids = selected + [planned[i-1] for i in ordinals]
+    if pending is not None and int(pending) < target_quantity:
+        if future_choice != "keep_paid":
+            raise BillingConflict("explicit keep_paid choice required for lower paid successor")
+        _validate_retirement_selection(db, account=account, selected_ids=retirement_ids,
+            required_count=target_quantity-int(pending), planned_new_ids=planned)
+    elif future_choice is not None or retirement_ids:
+        raise BillingConflict("no lower paid successor requires a retirement choice")
+    _set_mirrored_configuration_limit(db, grant_id=grant.id, quantity=target_quantity)
+    account.slot_quantity = target_quantity
+    account.updated_at = point
+    created = _create_missing_configurations(db, user=user, grant=grant,
+        count=target_quantity-before, now=point, planned_ids=planned)
+    _replace_scheduled_retirements(db, account=account, selected_ids=retirement_ids,
+        effective_at=account.pending_period_start if retirement_ids else None, now=point)
+    _extend_live_mirror(db, account=account, grant=grant, period_end=account.current_period_end)
+    result = {"slot_quantity": target_quantity, "configuration_ids": [str(r.slot.id) for r in created],
+        "effective_at": _iso(point), "status": "provisioning"}
+    db.add(BillingEarnedQuantityOp(billing_account_id=account.id, idempotency_key=key,
+        request_hash=request_hash, result_json=result, created_at=point))
+    record_audit_event(db, event_type="billing.earned_quantity.increased", actor_kind="user",
+        actor_user_id=user.id, object_type="billing_account", object_id=str(account.id),
+        payload={"quantity_before": before, "quantity_after": target_quantity,
+            "configuration_ids": result["configuration_ids"],
+            "retire_configuration_ids": [str(x) for x in retirement_ids]})
+    db.flush()
+    return result
+
+
+def update_earned_retirement_selection(db: Session, *, user: User, target_quantity: int,
+                                       configuration_ids: list[uuid.UUID], now: datetime | None = None) -> dict:
+    point = utc_point(now or utcnow())
+    account, offer, grant = _commercial_account_for_user(db, user=user, for_update=True)
+    if (offer.code != "commercial-rub-v1" or account.billing_mode != "manual"
+            or grant.status != "active" or grant.valid_from > point or grant.valid_until is None
+            or grant.valid_until <= point or account.cancel_at_period_end
+            or db.scalar(select(AccessGrant.id).join(Plan, Plan.id == AccessGrant.plan_id).where(
+                AccessGrant.user_id == user.id, Plan.code == "yookassa-review").limit(1)) is not None
+            or _current_earned_consumption(db, account=account, point=point) is None):
+        raise BillingConflict("active commercial earned access is required")
+    if (account.pending_slot_quantity is not None or account.pending_period_start is not None
+            or account.pending_period_end is not None or account.current_period_end != account.quantity_period_end
+            or grant.valid_until != account.quantity_period_end):
+        raise BillingConflict("earned decrease requires an unpurchased next period")
+    _ensure_no_other_inflight_payment(db, account=account)
+    before = int(account.slot_quantity)
+    if type(target_quantity) is not int or not 1 <= target_quantity <= before <= 3:
+        raise BillingConflict("earned decrease target is invalid")
+    rows = _scheduled_retirement_rows(db, account=account)
+    if any(r.period_source != "earned" or r.effective_at != account.quantity_period_end for r in rows):
+        raise BillingConflict("retirement schedule requires review")
+    slots, profiles = _active_configuration_rows(db, account=account)
+    by_slot = {slot.id: set() for slot in slots}
+    if (len(slots) != before or len(profiles) != 2*before
+            or any(slot.expires_at != grant.valid_until for slot in slots)
+            or mirrored_configuration_limit(db, grant_id=grant.id, for_update=True) != before):
+        raise BillingConflict("commercial configuration mirror requires review")
+    for profile in profiles:
+        if (profile.connection_slot_id not in by_slot or profile.expires_at != grant.valid_until
+                or profile.status not in {"active", "provisioning"}):
+            raise BillingConflict("commercial configuration mirror requires review")
+        by_slot[profile.connection_slot_id].add(profile.protocol)
+    if any(v != {"wireguard", "amneziawg"} for v in by_slot.values()):
+        raise BillingConflict("commercial configuration mirror requires review")
+    selected = _validate_retirement_selection(db, account=account, selected_ids=list(configuration_ids),
+                                              required_count=before-target_quantity)
+    effective = account.quantity_period_end if selected else None
+    if set(selected) != {r.connection_slot_id for r in rows}:
+        _replace_scheduled_retirements(db, account=account, selected_ids=selected,
+            effective_at=effective, now=point, period_source="earned")
+        record_audit_event(db, event_type="billing.earned_quantity.retirement_selection.updated",
+            actor_kind="user", actor_user_id=user.id, object_type="billing_account", object_id=str(account.id),
+            payload={"target_quantity": target_quantity, "configuration_ids": [str(x) for x in selected],
+                     "effective_at": _iso(effective)})
+    return {"target_quantity": target_quantity, "configuration_ids": selected, "effective_at": effective}

@@ -366,6 +366,7 @@ class BillingScheduledRetirement(Base):
     __tablename__ = "billing_scheduled_retirements"
     __table_args__ = (
         UniqueConstraint("billing_account_id", "connection_slot_id", name="uq_billing_scheduled_retirements_account_slot"),
+        CheckConstraint("period_source IN ('paid', 'earned')", name="billing_retirement_period_source"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -375,8 +376,24 @@ class BillingScheduledRetirement(Base):
     connection_slot_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("connection_slots.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    period_source: Mapped[str] = mapped_column(String(8), server_default=text("'paid'"), nullable=False)
     effective_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
+
+
+class BillingEarnedQuantityOp(Base):
+    __tablename__ = "billing_earned_quantity_ops"
+    __table_args__ = (
+        CheckConstraint("length(request_hash) = 64", name="billing_earned_quantity_ops_hash_length"),
+    )
+
+    billing_account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("billing_accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    result_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class BillingPayment(Base):

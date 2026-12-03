@@ -83,6 +83,9 @@ from app.services.billing import (
     bind_provider_create_response,
     current_quantity_period_is_paid,
     monthly_amount_kopeks,
+    increase_earned_quantity,
+    update_earned_retirement_selection,
+    ordinary_renewal_covered_by_credit,
     prepare_manual_payment_intent,
     reconcile_payment,
     scheduled_retirement_configuration_ids,
@@ -1868,6 +1871,7 @@ def _account_billing_summary(db: Session, *, user: User) -> BillingAccountSummar
             account.billing_mode == "manual"
             and account.status in {"trial", "active_paid", "expired"}
             and account.pending_slot_quantity is None
+            and not ordinary_renewal_covered_by_credit(db, account=account, now=point)
         ),
         can_add_devices_now=(
             account.status == "active_paid"
@@ -2241,6 +2245,78 @@ def account_billing_payment_create(
     except (BillingError, YooKassaError) as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail="payment provider state mismatch") from exc
+
+
+class EarnedQuantityRequest(BaseModel):
+    target_quantity: int = Field(ge=1, le=3, strict=True)
+    future_choice: Literal["keep_paid"] | None = None
+    retire_configuration_ids: list[UUID] = Field(default_factory=list, max_length=3)
+    retire_new_configuration_ordinals: list[int] = Field(default_factory=list, max_length=3)
+
+
+class EarnedQuantityResponse(BaseModel):
+    slot_quantity: int
+    configuration_ids: list[UUID]
+    effective_at: datetime
+    status: Literal["provisioning", "accepted"]
+
+
+@router.post("/account/billing/earned-quantity", response_model=EarnedQuantityResponse,
+             status_code=status.HTTP_202_ACCEPTED)
+def account_billing_earned_quantity(
+    payload: EarnedQuantityRequest,
+    idempotency_key: str = Header(alias="Idempotency-Key"),
+    current: tuple[AuthSession, User] = Depends(_current_session),
+    db: Session = Depends(get_db),
+    _: None = Depends(_require_external_onboarding),
+    __: None = Depends(_require_csrf),
+):
+    _, user = current
+    try:
+        result = increase_earned_quantity(db, user=user, idempotency_key=idempotency_key,
+            target_quantity=payload.target_quantity, future_choice=payload.future_choice,
+            retire_configuration_ids=payload.retire_configuration_ids,
+            retire_new_configuration_ordinals=payload.retire_new_configuration_ordinals)
+        response = EarnedQuantityResponse(**result)
+        db.commit()
+    except BillingError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except DomainV2Error as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="earned configuration cannot be created") from exc
+    trigger_wg_access_agent_best_effort()
+    return response
+
+
+class EarnedRetirementRequest(BaseModel):
+    target_quantity: int = Field(ge=1, le=3, strict=True)
+    configuration_ids: list[UUID] = Field(default_factory=list, max_length=3)
+
+
+class EarnedRetirementResponse(BaseModel):
+    target_quantity: int
+    configuration_ids: list[UUID]
+    effective_at: datetime | None
+
+
+@router.put("/account/billing/earned-retirements", response_model=EarnedRetirementResponse)
+def account_billing_earned_retirements(payload: EarnedRetirementRequest,
+    current: tuple[AuthSession, User] = Depends(_current_session),
+    db: Session = Depends(get_db),
+    _: None = Depends(_require_external_onboarding),
+    __: None = Depends(_require_csrf),
+):
+    _, user = current
+    try:
+        result = update_earned_retirement_selection(db, user=user, target_quantity=payload.target_quantity,
+                                                     configuration_ids=payload.configuration_ids)
+        response = EarnedRetirementResponse(**result)
+        db.commit()
+    except (BillingError, DomainV2Error) as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return response
 
 
 class BillingRetirementSelectionRequest(BaseModel):
