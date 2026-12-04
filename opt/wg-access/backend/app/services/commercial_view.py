@@ -11,6 +11,7 @@ from app.models import (BillingAccount, BillingOffer, BillingPayment, BillingSch
     AccessGrant, AccessGrantProtocolLimit, ConnectionSlot, ConnectionProfile,
     ReferralProgram, ReferralAttribution, ReferralMonthGrant, ReferralMonthConsumption,
     PersonalMailOutbox, Invite, InviteRedemption, Plan, User)
+from app.services.referral_display import referral_display_name
 from app.services.coverage_projection import coverage_projection, CoverageProjection, legacy_renewal_boundary, renewal_dedupe_key
 
 
@@ -62,7 +63,14 @@ class PersonalMailEvidence(BaseModel):
     boundary_at: datetime | None = None
 
 
+class BonusHistoryRow(BaseModel):
+    invitee_display_name: str | None
+    earned_at: datetime
+    consumed_at: datetime | None
+
+
 class ReferralAuditRow(BaseModel):
+    invitee_display_name: str | None = None
     invite_id: UUID
     invitee_user_id: UUID | None
     invitee_account_id: UUID | None
@@ -219,13 +227,32 @@ def mail_evidence(db, *, account, limit=200):
 
 
 def referral_audit(db, *, account, limit=200):
-    rows=db.execute(select(ReferralAttribution,ReferralMonthGrant,ReferralMonthConsumption)
+    rows=db.execute(select(ReferralAttribution,ReferralMonthGrant,ReferralMonthConsumption,User.display_name,User.deletion_requested_at)
         .outerjoin(ReferralMonthGrant,ReferralMonthGrant.invite_id==ReferralAttribution.invite_id)
         .outerjoin(ReferralMonthConsumption,ReferralMonthConsumption.grant_id==ReferralMonthGrant.id)
-        .where(ReferralAttribution.inviter_account_id==account.id)
+        .outerjoin(User, User.id == ReferralAttribution.invitee_user_id)
+        .where(ReferralAttribution.inviter_account_id==account.id, ReferralAttribution.inviter_user_id==account.user_id)
         .order_by(ReferralAttribution.issued_at.desc(),ReferralAttribution.invite_id.desc()).limit(limit+1)).all()
-    return [ReferralAuditRow(invite_id=a.invite_id,invitee_user_id=a.invitee_user_id,
+    return [ReferralAuditRow(invitee_display_name=referral_display_name(name) if deleted is None else None,
+        invite_id=a.invite_id,invitee_user_id=a.invitee_user_id,
         invitee_account_id=a.invitee_account_id,registered_at=a.registered_at,issued_at=a.issued_at,
         grant_id=g.id if g else None,qualifying_payment_id=g.qualifying_payment_id if g else None,
         earned_at=g.earned_at if g else None,consumed_at=c.consumed_at if c else None,
-        period_start=c.period_start if c else None,period_end=c.period_end if c else None) for a,g,c in rows[:limit]],len(rows)>limit
+        period_start=c.period_start if c else None,period_end=c.period_end if c else None) for a,g,c,name,deleted in rows[:limit]],len(rows)>limit
+
+
+def bonus_history(db, *, account, now):
+    """Owner-scoped durable awards only; no invitee IDs, emails or payment data."""
+    rows = db.execute(select(ReferralMonthGrant.earned_at, ReferralMonthConsumption.consumed_at,
+            User.display_name, User.deletion_requested_at)
+        .select_from(ReferralMonthGrant)
+        .outerjoin(ReferralMonthConsumption, (ReferralMonthConsumption.grant_id == ReferralMonthGrant.id) &
+                   (ReferralMonthConsumption.billing_account_id == ReferralMonthGrant.inviter_account_id) &
+                   (ReferralMonthConsumption.consumed_at <= now))
+        .outerjoin(User, User.id == ReferralMonthGrant.invitee_user_id)
+        .where(ReferralMonthGrant.inviter_account_id == account.id,
+               ReferralMonthGrant.inviter_user_id == account.user_id,
+               ReferralMonthGrant.earned_at <= now)
+        .order_by(ReferralMonthGrant.earned_at.desc(), ReferralMonthGrant.id.desc()))
+    return [BonusHistoryRow(invitee_display_name=referral_display_name(name) if deleted is None else None,
+             earned_at=earned, consumed_at=consumed) for earned, consumed, name, deleted in rows]

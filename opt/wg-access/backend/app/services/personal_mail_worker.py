@@ -17,7 +17,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.services.commercial_transaction import lock_commercial_lifecycle
-from app.models import AccessGrant, PersonalMailOutbox, Plan, ReferralProgram, User
+from app.models import AccessGrant, PersonalMailOutbox, Plan, ReferralProgram, ReferralMonthGrant, User
+from app.services.referral_display import invitee_name
 from app.services.auth_v2 import AuthV2Error, issue_referral_reminder_magic_link, issue_commercial_personal_magic_link
 from app.services.personal_mail_commercial import KIND_FLAGS, kind_enabled, lock_program, reward_eligibility, renewal_eligibility
 from app.services.commercial import referral_capability, ReferralNotEligible
@@ -86,6 +87,7 @@ class PilotClaim:
     kind: str = 'pilot_monthly'
     projection: CoverageProjection | None = field(default=None, repr=False)
     referral_allowed: bool = False
+    invitee_display_name: str | None = field(default=None, repr=False)
 
 
 def pilot_message(personal_url: str) -> tuple[str, str]:
@@ -197,7 +199,13 @@ def _claim(engine: Engine, limit: int) -> tuple[str, PilotClaim | None]:
         row.token_id = link.row.id
         row.error_code = None
         _audit(db, row, 'claimed')
-        job = PilotClaim(row.id, recipient, link.token, row.kind, projection, referral_allowed)
+        name = None
+        if row.kind == 'referral_reward':
+            # Eligibility above validated grant identity and exact context/dedupe.
+            grant = db.get(ReferralMonthGrant, UUID(row.context_json['grant_id']))
+            if grant is not None and grant.inviter_user_id == row.user_id:
+                name = invitee_name(db, grant.invitee_user_id)
+        job = PilotClaim(row.id, recipient, link.token, row.kind, projection, referral_allowed, name)
         db.commit()  # Durable claim AND hashed token before transport.
         return 'claimed', job
 

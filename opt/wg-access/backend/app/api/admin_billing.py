@@ -18,6 +18,7 @@ from app.api.auth_v2 import _require_admin, YOOKASSA_REVIEW_OFFER_CODE
 from app.db.session import get_db
 from app.models import AccessGrant, AuditEvent, BillingAccount, BillingOffer, BillingPayment, PersonalMailOutbox, User
 from app.services.commercial_transaction import lock_commercial_lifecycle
+from app.services.referral_analytics import ReferralAnalytics, referral_analytics
 from app.services.coverage_projection import coverage_projection, renewal_due
 from app.services.commercial_view import (
     CommercialView, SettlementView, PersonalMailEvidence, PersonalMailStateCount, ReferralAuditRow,
@@ -294,6 +295,7 @@ class AccountDetailResponse(BaseModel):
 
 
 class Overview(BaseModel):
+    referral_analytics: ReferralAnalytics | None = None
     commercial_active_period_sources: dict[str, int] = Field(default_factory=dict)
     settlement_by_severity: dict[str, int] = Field(default_factory=dict)
     as_of_utc: datetime
@@ -393,6 +395,7 @@ def overview(response: Response, days: LookbackDays = LookbackDays.days_30,
                    PersonalMailOutbox.completed_at <= now)).all()
         reminder_count += sum(renewal_boundary(row, account) is not None for row, account, _ in rows)
     return Overview(
+        referral_analytics=referral_analytics(db, now=now) if scope != "review" else None,
         commercial_active_period_sources=active_sources,
         settlement_by_severity=settlements,
         as_of_utc=now, period_start_utc=start, period_end_utc=now, scope=scope,

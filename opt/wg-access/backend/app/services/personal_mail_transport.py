@@ -79,9 +79,14 @@ def personal_message(claim: PilotClaim, url: str) -> tuple[str, str]:
     if p is None:
         raise ValueError('missing projection')
     if claim.kind == 'referral_reward':
-        subject = 'Secret Studio — бонусный месяц / Bonus month'
-        ru = 'Благодаря вашей рекомендации вам начислен один дополнительный месяц доступа к Secret Studio.\n\n'
-        en = 'Thanks to your recommendation, you have earned one additional month of access to Secret Studio.\n\n'
+        subject = 'Secret Studio — поздравляем с бонусным месяцем! / Congratulations on your bonus month!'
+        name = claim.invitee_display_name
+        who_ru = f'Приглашённый вами пользователь «{name}»' if name else 'Приглашённый вами пользователь'
+        who_en = f'The user you invited, “{name}”,' if name else 'The user you invited'
+        ru = (f'{who_ru} оплатил свой первый месяц подписки. Поздравляем! '
+              'В благодарность за вашу рекомендацию мы дарим вам дополнительный месяц доступа к Secret Studio.\n\n')
+        en = (f'{who_en} has paid for their first month. Congratulations! '
+              'As a thank-you for your recommendation, you have earned an extra month of access to Secret Studio.\n\n')
         if p.state == 'covered':
             r, e = _dates(p.service_through)
             ru += f'Гарантированный доступ с учётом бонусов — до {r}.\n'
@@ -95,6 +100,8 @@ def personal_message(claim: PilotClaim, url: str) -> tuple[str, str]:
             en += f'Saved bonus months: {p.available_months}.\nTo restore access, pay for one month. Your saved bonus months will then be used automatically.\n'
         else:
             raise ValueError('unresolved reward coverage')
+        ru += '\nСпасибо, что рекомендуете нас друзьям!\n'
+        en += '\nThank you for recommending us to your friends!\n'
     elif claim.kind == 'renewal' and p.state == 'covered':
         subject = 'Secret Studio — напоминание о продлении / Renewal reminder'
         r,e = _dates(p.next_payment_due_at)

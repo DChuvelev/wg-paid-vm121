@@ -16,7 +16,7 @@ from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.services.commercial_transaction import lock_commercial_lifecycle
-from app.services.commercial_view import CommercialView, PersonalMailStateCount, commercial_view, personal_mail_counts
+from app.services.commercial_view import CommercialView, PersonalMailStateCount, commercial_view, personal_mail_counts, BonusHistoryRow, bonus_history
 from app.config import settings
 from app.services.admin_auth import AdminAuthorizationUnavailable, admin_token_matches, load_admin_token
 from app.agent_trigger import trigger_wg_access_agent_best_effort
@@ -1751,6 +1751,7 @@ class GrantSummary(BaseModel):
 
 class BillingAccountSummary(BaseModel):
     commercial: CommercialView | None = None
+    bonus_history: list[BonusHistoryRow] = Field(default_factory=list)
     access_grant_id: UUID
     status: Literal["trial", "active_paid", "past_due", "expired"]
     current_period_start: datetime
@@ -1854,6 +1855,7 @@ def _account_billing_summary(db: Session, *, user: User) -> BillingAccountSummar
     actions_safe = view is None or (not view.settlement_blocked and view.coverage_state in {"covered", "trial", "inactive", "cancel_at_period_end"})
     return BillingAccountSummary(
         commercial=view,
+        bonus_history=bonus_history(db, account=account, now=point) if view is not None else [],
         access_grant_id=account.access_grant_id,
         status=account.status,
         current_period_start=account.current_period_start,
