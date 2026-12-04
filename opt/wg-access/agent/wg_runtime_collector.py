@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import hashlib
+from ipaddress import IPv4Address
 import json
 import os
 import re
@@ -226,7 +227,7 @@ def parse_exit_catalog(lines):
             raise RuntimeError("duplicate exit catalog key")
         values[key] = value
 
-    if values.get("schema") != "router-wgpay-exit-catalog-v1":
+    if values.get("schema") not in ("router-wgpay-exit-catalog-v1", "router-wgpay-exit-catalog-v2"):
         raise RuntimeError("invalid exit catalog schema")
     if values.get("result") == "EMPTY":
         return None
@@ -242,11 +243,16 @@ def parse_exit_catalog(lines):
         "selector5",
         "confirm_sha256",
     ]
+    v2 = values["schema"] == "router-wgpay-exit-catalog-v2"
+    if v2:
+        expected[-1:-1] = [f"detail{i}" for i in range(1, 6)]
     if list(values) != expected:
         raise RuntimeError("invalid exit catalog shape")
     generation = values["source_generation"]
     if not generation or len(generation) > 128:
         raise RuntimeError("invalid exit catalog generation")
+    if v2 and (not re.fullmatch(r"[1-9][0-9]{0,11}", values["generated_epoch"]) or int(values["generated_epoch"]) > 253402300799):
+        raise RuntimeError("invalid exit catalog generated epoch")
     generated_at = epoch_to_iso(values["generated_epoch"])
     if generated_at is None:
         raise RuntimeError("invalid exit catalog generated epoch")
@@ -262,7 +268,26 @@ def parse_exit_catalog(lines):
         display_name = values[f"selector{selector}"]
         if not display_name or len(display_name) > 96:
             raise RuntimeError("invalid exit catalog display name")
-        exits.append({"selector": selector, "display_name": display_name})
+        item = {"selector": selector, "display_name": display_name}
+        if v2:
+            try:
+                endpoint, public_ip, observed = values[f"detail{selector}"].split(",")
+                if endpoint != "-":
+                    host, port = endpoint.split(":")
+                    if str(IPv4Address(host)) != host or not port.isdecimal() or str(int(port)) != port or not 1 <= int(port) <= 65535:
+                        raise ValueError("invalid endpoint")
+                    item["endpoint"] = endpoint
+                if public_ip == "-":
+                    if observed != "0":
+                        raise ValueError("unexpected observation")
+                else:
+                    if endpoint == "-" or str(IPv4Address(public_ip)) != public_ip or not observed.isdecimal() or str(int(observed)) != observed or not 0 < int(observed) <= int(values["generated_epoch"]):
+                        raise ValueError("invalid public IP observation")
+                    item["public_ip"] = public_ip
+                    item["ip_observed_at"] = epoch_to_iso(observed)
+            except (ValueError, OverflowError, OSError) as exc:
+                raise RuntimeError("invalid exit catalog technical detail") from exc
+        exits.append(item)
     return {
         "generated_at": generated_at,
         "source_generation": generation,

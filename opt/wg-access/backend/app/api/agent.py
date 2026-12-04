@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from ipaddress import IPv4Address
 from uuid import UUID
 from typing import Literal
 
@@ -365,6 +366,22 @@ class RuntimeSnapshotRowRequest(BaseModel):
 class RuntimeExitCatalogEntryRequest(BaseModel):
     selector: int = Field(ge=1, le=5)
     display_name: str = Field(min_length=1, max_length=96)
+    endpoint: str | None = Field(default=None, max_length=21)
+    public_ip: str | None = Field(default=None, max_length=15)
+    ip_observed_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def validate_technical_details(self):
+        if self.endpoint is not None:
+            host, port = self.endpoint.split(":")
+            if str(IPv4Address(host)) != host or not port.isdecimal() or str(int(port)) != port or not 1 <= int(port) <= 65535:
+                raise ValueError("invalid endpoint")
+        if self.public_ip is None:
+            if self.ip_observed_at is not None:
+                raise ValueError("observation without public IP")
+        elif self.endpoint is None or str(IPv4Address(self.public_ip)) != self.public_ip or self.ip_observed_at is None or self.ip_observed_at.utcoffset() is None:
+            raise ValueError("invalid public IP observation")
+        return self
 
 
 class RuntimeExitCatalogRequest(BaseModel):
@@ -378,6 +395,8 @@ class RuntimeExitCatalogRequest(BaseModel):
         selectors = [item.selector for item in self.exits]
         if selectors != [1, 2, 3, 4, 5]:
             raise ValueError("exit catalog selectors must be exactly 1..5")
+        if any(item.ip_observed_at is not None and (self.generated_at.utcoffset() is None or item.ip_observed_at > self.generated_at) for item in self.exits):
+            raise ValueError("invalid catalog observation timestamp")
         return self
 
 

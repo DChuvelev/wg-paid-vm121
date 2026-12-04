@@ -3393,6 +3393,54 @@ class AdminRuntimeConnectionRow(BaseModel):
     tx_bytes_per_second: float
 
 
+class AdminExitSelectorRow(BaseModel):
+    selector: int = Field(ge=1, le=5)
+    slot: str
+    interface: str
+    display_name: str | None = None
+    endpoint_ip: str | None = None
+    endpoint_port: int | None = None
+    public_ip: str | None = None
+    ip_observed_at: datetime | None = None
+    ip_age_seconds: float | None = None
+    ip_state: Literal["observed", "stale", "unavailable"] = "unavailable"
+
+
+def _admin_exit_catalog(snapshot, received_at, now):
+    # The catalog normally republishes every 300s. A fresh collector receipt
+    # cannot make an old source sample fresh. Three intervals is the display limit.
+    max_age = 900
+    catalog = (snapshot or {}).get("exit_catalog") or {}
+    generated_at = catalog.get("generated_at")
+    generation = catalog.get("source_generation")
+    entries = {item["selector"]: item for item in catalog.get("exits", [])}
+    def age(t):
+        return (now - t).total_seconds() if isinstance(t, datetime) and t.utcoffset() is not None else None
+    source_age = age(generated_at)
+    receipt_age = age(received_at)
+    catalog_stale = source_age is None or not -30 <= source_age <= max_age or receipt_age is None or not -30 <= receipt_age <= max(1, int(settings.runtime_snapshot_stale_seconds))
+    rows = []
+    for selector, index in enumerate((3, 4, 5, 1, 2), 1):
+        item = entries.get(selector, {})
+        endpoint = item.get("endpoint")
+        endpoint_ip, port = endpoint.split(":") if endpoint else (None, None)
+        public_ip = item.get("public_ip")
+        observed_at = item.get("ip_observed_at")
+        observed_age = age(observed_at)
+        ip_state = "unavailable"
+        if public_ip and observed_age is not None:
+            ip_state = "stale" if catalog_stale or not -30 <= observed_age <= max_age else "observed"
+        rows.append(AdminExitSelectorRow(
+            selector=selector, slot=f"egress{index}", interface=f"vpn{index}",
+            display_name=item.get("display_name"), endpoint_ip=endpoint_ip,
+            endpoint_port=int(port) if port else None, public_ip=public_ip,
+            ip_observed_at=observed_at, ip_age_seconds=max(0.0, observed_age) if observed_age is not None else None,
+            ip_state=ip_state,
+        ))
+    return dict(selector_catalog_generated_at=generated_at, selector_source_generation=generation,
+                selector_catalog_stale=catalog_stale, selectors=rows)
+
+
 class AdminRuntimeConnectionsResponse(BaseModel):
     generated_at: datetime | None
     received_at: datetime | None
@@ -3401,6 +3449,10 @@ class AdminRuntimeConnectionsResponse(BaseModel):
     sample_interval_seconds: float | None
     unmatched_runtime_rows_count: int
     rows: list[AdminRuntimeConnectionRow]
+    selector_catalog_generated_at: datetime | None = None
+    selector_source_generation: str | None = None
+    selector_catalog_stale: bool = True
+    selectors: list[AdminExitSelectorRow] = Field(default_factory=list)
 
 
 class AdminUserMetadataUpdateRequest(BaseModel):
@@ -4237,6 +4289,7 @@ def admin_runtime_connections(db: Session = Depends(get_db)):
             sample_interval_seconds=None,
             unmatched_runtime_rows_count=0,
             rows=[],
+            **_admin_exit_catalog(None, None, utcnow()),
         )
 
     now = utcnow()
@@ -4328,6 +4381,7 @@ def admin_runtime_connections(db: Session = Depends(get_db)):
         sample_interval_seconds=float(snapshot.get("sample_interval_seconds")),
         unmatched_runtime_rows_count=unmatched,
         rows=rows,
+        **_admin_exit_catalog(snapshot, received_at, now),
     )
 
 
