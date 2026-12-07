@@ -96,17 +96,31 @@ def pilot_message(personal_url: str) -> tuple[str, str]:
         'Secret Studio — пригласите друга / Invite a friend',
         'Здравствуйте!\n\nНаш сервис развивается благодаря вашим рекомендациям. '
         'Если среди ваших знакомых есть те, кому он может быть полезен, '
-        'пригласите их через личный кабинет:\n\n' + personal_url +
+        'приглашайте их в Secret Studio!\n\n'
+        'Как пригласить друга?\n\n'
+        '1. Войдите в личный кабинет по ссылке ниже.\n'
+        '2. Прокрутите страницу до раздела «Приглашения».\n'
+        '3. Нажмите кнопку «Создать приглашение».\n'
+        '4. Скопируйте появившуюся ссылку и отправьте её своему знакомому.\n\n'
+        'Если хотите пригласить нескольких друзей, создайте отдельное приглашение для каждого.\n\n'
+        'Войти в личный кабинет:\n\n' + personal_url +
         '\n\nСсылка действует 7 дней и предназначена только для вас. '
-        'Если срок истёк, войдите в кабинет обычным способом. '
-        'Спасибо, что рекомендуете нас!\n\n'
+        'Если срок истёк, войдите в кабинет обычным способом.\n\n'
+        'Спасибо, что пользуетесь Secret Studio и рекомендуете нас друзьям!\n\n'
         '----------------------------------------\n\n'
         'Hello!\n\nOur service grows through your recommendations. '
-        'If you know someone who might find it useful, invite them from your account:\n\n' +
-        personal_url + '\n\nThis link is valid for 7 days and is for you only. '
-        'If it expires, sign in as usual. Thank you for recommending us!\n'
+        'If you know someone who might find it useful, invite them to Secret Studio!\n\n'
+        'How to invite a friend:\n\n'
+        '1. Sign in to your account using the link below.\n'
+        '2. Scroll down to the “Referrals” section.\n'
+        '3. Click “Create invitation”.\n'
+        '4. Copy the invitation link and send it to your friend.\n\n'
+        'To invite several friends, create a separate invitation for each person.\n\n'
+        'Sign in to your account:\n\n' + personal_url +
+        '\n\nThis link is valid for 7 days and is for you only. '
+        'If it expires, sign in as usual.\n\n'
+        'Thank you for using Secret Studio and recommending us to your friends!\n'
     )
-
 
 def _finish(db: Session, row: PersonalMailOutbox, state: str, now: datetime,
             error: str | None = None) -> None:
