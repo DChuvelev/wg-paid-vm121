@@ -339,6 +339,7 @@ def issue_bulk_invite_campaign(
     max_registrations: int,
     trial_days: int,
     expires_at: datetime,
+    wireguard_profile_limit: int = 1,
     recipient_referrals_enabled: bool = True,
     recipient_referral_limit: int = 3,
     request_id: str | None = None,
@@ -364,6 +365,10 @@ def issue_bulk_invite_campaign(
         raise BulkInviteRejected("bulk invite requires a commercial plan")
     if int(offer.base_slot_quantity) != 1:
         raise BulkInviteRejected("bulk invite requires one base configuration")
+    if type(wireguard_profile_limit) is not int or not (
+        int(offer.base_slot_quantity) <= wireguard_profile_limit <= int(offer.max_slot_quantity)
+    ):
+        raise BulkInviteRejected("bulk invite trial quantity is invalid")
     if int(plan.default_wireguard_limit) != int(offer.base_slot_quantity) or int(plan.default_amneziawg_limit) != int(offer.base_slot_quantity):
         raise BulkInviteRejected("commercial plan configuration limit drift")
     tok = secret_token()
@@ -375,6 +380,7 @@ def issue_bulk_invite_campaign(
         max_registrations=int(max_registrations),
         used_count=0,
         trial_days=int(trial_days),
+        wireguard_profile_limit=wireguard_profile_limit,
         recipient_referrals_enabled=bool(recipient_referrals_enabled),
         recipient_referral_limit=recipient_referral_limit,
         expires_at=expires_at,
@@ -395,6 +401,7 @@ def issue_bulk_invite_campaign(
             "plan_id": str(plan.id),
             "max_registrations": int(max_registrations),
             "trial_days": int(trial_days),
+            "wireguard_profile_limit": wireguard_profile_limit,
             "recipient_referrals_enabled": bool(recipient_referrals_enabled),
             "recipient_referral_limit": recipient_referral_limit,
             "expires_at": expires_at.isoformat(),
@@ -491,6 +498,9 @@ def _assert_invite_active(db: Session, *, invite: Invite, now: datetime) -> Plan
     if offer is not None:
         if not commercial_invite_is_effective(db, invite=invite, now=now):
             raise InviteRejected("invalid invite")
+    elif invite.bulk_campaign_id is not None:
+        # A campaign must not fall through to a non-commercial grant.
+        raise InviteRejected("invalid invite")
     elif invite.created_by_kind == "user":
         # User-generated invites are commercial referrals only. Do not let a
         # malformed/stale user invite escape into the pilot/admin plan path.
@@ -1032,6 +1042,9 @@ def request_bulk_invite_registration(
     plan = db.get(Plan, campaign.plan_id)
     if plan is None or not plan.active or offer is None:
         raise BulkInviteRejected("bulk invite unavailable")
+    quantity = int(campaign.wireguard_profile_limit)
+    if not (int(offer.base_slot_quantity) <= quantity <= int(offer.max_slot_quantity)):
+        raise BulkInviteRejected("bulk invite unavailable")
     child_token = secret_token()
     child_id = uuid.uuid4()
     insert_stmt = (
@@ -1044,7 +1057,7 @@ def request_bulk_invite_registration(
             created_by_label=campaign.label,
             intended_email=normalized,
             pending_email=None,
-            wireguard_profile_limit=int(offer.base_slot_quantity),
+            wireguard_profile_limit=quantity,
             plan_id=campaign.plan_id,
             bulk_campaign_id=campaign.id,
             recipient_referrals_enabled=bool(campaign.recipient_referrals_enabled),
@@ -1079,6 +1092,7 @@ def request_bulk_invite_registration(
                 "bulk_campaign_id": str(campaign.id),
                 "email_hash": email_fingerprint(normalized),
                 "plan_id": str(campaign.plan_id),
+                "wireguard_profile_limit": quantity,
                 "recipient_referrals_enabled": bool(campaign.recipient_referrals_enabled),
                 "recipient_referral_limit": int(campaign.recipient_referral_limit),
             },
@@ -1678,6 +1692,8 @@ def _claim_bulk_invite_capacity(
         update(BulkInviteCampaign)
         .where(
             BulkInviteCampaign.id == invite.bulk_campaign_id,
+            BulkInviteCampaign.plan_id == invite.plan_id,
+            BulkInviteCampaign.wireguard_profile_limit == invite.wireguard_profile_limit,
             BulkInviteCampaign.revoked_at.is_(None),
             BulkInviteCampaign.expires_at > now,
             BulkInviteCampaign.used_count < BulkInviteCampaign.max_registrations,
@@ -1828,6 +1844,8 @@ def consume_magic_link(
                 ):
                     agent_wakeup_needed = True
             else:
+                if invite.bulk_campaign_id is not None:
+                    raise MagicLinkRejected("invalid magic link")
                 grant = create_grant_from_plan(
                     db,
                     user=user,

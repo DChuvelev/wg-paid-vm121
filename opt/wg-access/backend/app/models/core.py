@@ -94,6 +94,7 @@ class BulkInviteCampaign(Base):
         CheckConstraint("max_registrations >= 1", name="bulk_invite_campaigns_max_positive"),
         CheckConstraint("used_count >= 0 AND used_count <= max_registrations", name="bulk_invite_campaigns_used_count_range"),
         CheckConstraint("trial_days >= 1", name="bulk_invite_campaigns_trial_days_positive"),
+        CheckConstraint("wireguard_profile_limit >= 1", name="bulk_invite_campaigns_profile_limit_positive"),
         CheckConstraint("recipient_referral_limit >= 0", name="bulk_invite_campaigns_recipient_referral_limit_nonnegative"),
     )
 
@@ -105,6 +106,7 @@ class BulkInviteCampaign(Base):
     max_registrations: Mapped[int] = mapped_column(Integer, nullable=False)
     used_count: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
     trial_days: Mapped[int] = mapped_column(Integer, nullable=False)
+    wireguard_profile_limit: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"), nullable=False)
     recipient_referrals_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
     recipient_referral_limit: Mapped[int] = mapped_column(Integer, default=3, server_default=text("3"), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)

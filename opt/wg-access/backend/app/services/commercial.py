@@ -246,8 +246,9 @@ def commercial_invite_is_effective(
     if invite.bulk_campaign_id is not None:
         campaign = db.get(BulkInviteCampaign, invite.bulk_campaign_id)
         return (
-            quantity == base_quantity
+            base_quantity <= quantity <= max_quantity
             and campaign is not None
+            and quantity == int(campaign.wireguard_profile_limit)
             and campaign.plan_id == invite.plan_id
             and invite.created_by_kind == "system"
             and invite.created_by_user_id is None
@@ -314,9 +315,12 @@ def create_commercial_trial_registration(
     if int(offer.base_slot_quantity) != 1:
         raise CommercialRegistrationRejected("commercial base quantity must remain one")
     trial_quantity = int(invite.wireguard_profile_limit or -1)
-    if invite.bulk_campaign_id is not None or invite.created_by_kind == "user":
+    if invite.bulk_campaign_id is not None:
+        if not (int(offer.base_slot_quantity) <= trial_quantity <= int(offer.max_slot_quantity)):
+            raise CommercialRegistrationRejected("commercial campaign trial quantity is invalid")
+    elif invite.created_by_kind == "user":
         if trial_quantity != int(offer.base_slot_quantity):
-            raise CommercialRegistrationRejected("commercial referral/campaign trial quantity drift")
+            raise CommercialRegistrationRejected("commercial referral trial quantity drift")
     elif invite.created_by_kind == "admin":
         if not (int(offer.base_slot_quantity) <= trial_quantity <= int(offer.max_slot_quantity)):
             raise CommercialRegistrationRejected("commercial Admin trial quantity is invalid")
@@ -337,6 +341,8 @@ def create_commercial_trial_registration(
         campaign = db.get(BulkInviteCampaign, invite.bulk_campaign_id)
         if campaign is None or campaign.plan_id != invite.plan_id:
             raise CommercialRegistrationRejected("bulk invite campaign is unavailable")
+        if trial_quantity != int(campaign.wireguard_profile_limit):
+            raise CommercialRegistrationRejected("bulk invite campaign trial quantity drift")
         effective_trial_days = int(campaign.trial_days)
     else:
         if bulk_capacity_claimed:

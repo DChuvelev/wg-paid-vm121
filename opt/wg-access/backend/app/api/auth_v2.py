@@ -3311,6 +3311,7 @@ class AdminBulkInviteSummary(BaseModel):
     max_registrations: int
     used_count: int
     trial_days: int
+    wireguard_profile_limit: int
     recipient_referrals_enabled: bool
     recipient_referral_limit: int
     expires_at: datetime
@@ -3324,6 +3325,7 @@ class AdminBulkInviteCreateRequest(BaseModel):
     plan_id: UUID
     max_registrations: int = Field(ge=1, le=10000)
     trial_days: int = Field(ge=1, le=30)
+    wireguard_profile_limit: int = Field(default=1, ge=1, strict=True)
     recipient_referrals_enabled: bool = True
     recipient_referral_limit: int = Field(default=3, ge=0)
     expires_at: datetime
@@ -3612,6 +3614,7 @@ def _admin_bulk_invite_summary(campaign: BulkInviteCampaign, *, now: datetime | 
         max_registrations=int(campaign.max_registrations),
         used_count=int(campaign.used_count),
         trial_days=int(campaign.trial_days),
+        wireguard_profile_limit=int(campaign.wireguard_profile_limit),
         recipient_referrals_enabled=bool(campaign.recipient_referrals_enabled),
         recipient_referral_limit=int(campaign.recipient_referral_limit),
         expires_at=campaign.expires_at,
@@ -3771,6 +3774,7 @@ def admin_create_bulk_invite(
             plan_id=payload.plan_id,
             max_registrations=payload.max_registrations,
             trial_days=payload.trial_days,
+            wireguard_profile_limit=payload.wireguard_profile_limit,
             expires_at=payload.expires_at,
             recipient_referrals_enabled=payload.recipient_referrals_enabled,
             recipient_referral_limit=payload.recipient_referral_limit,
