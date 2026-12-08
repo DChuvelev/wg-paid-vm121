@@ -16,6 +16,7 @@ from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.services.commercial_transaction import lock_commercial_lifecycle
+from app.services.referral_history import ReferralInviteOutcome, own_invite_outcome
 from app.services.commercial_view import CommercialView, PersonalMailStateCount, commercial_view, personal_mail_counts, BonusHistoryRow, bonus_history
 from app.config import settings
 from app.services.admin_auth import AdminAuthorizationUnavailable, admin_token_matches, load_admin_token
@@ -2523,20 +2524,43 @@ def _referral_invite_summary(db: Session, invite: Invite, *, now: datetime) -> R
     )
 
 
-@router.get("/account/referrals", response_model=list[ReferralInviteSummary])
+class ReferralInviteHistoryItem(ReferralInviteSummary):
+    outcome: ReferralInviteOutcome
+
+
+class ReferralInviteHistoryPage(BaseModel):
+    items: list[ReferralInviteHistoryItem]
+    next_offset: int | None
+
+
+@router.get("/account/referrals", response_model=list[ReferralInviteSummary] | ReferralInviteHistoryPage)
 def account_referrals(
+    response: Response,
     current: tuple[AuthSession, User] = Depends(_current_session),
     db: Session = Depends(get_db),
     _: None = Depends(_require_external_onboarding),
+    include_outcomes: bool = False,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=2147483647),
 ):
     _, user = current
-    rows = db.execute(
+    query = (
         select(Invite)
         .where(Invite.created_by_kind == "user", Invite.created_by_user_id == user.id)
         .order_by(Invite.created_at.desc(), Invite.id.desc())
-    ).scalars().all()
+    )
     point = utcnow()
-    return [_referral_invite_summary(db, row, now=point) for row in rows]
+    if not include_outcomes:
+        rows = db.scalars(query).all()
+        return [_referral_invite_summary(db, row, now=point) for row in rows]
+    response.headers["Cache-Control"] = "private, no-store"
+    rows = db.scalars(query.offset(offset).limit(limit + 1)).all()
+    owner_commercial = db.scalar(select(BillingAccount.id).join(BillingOffer, BillingOffer.id == BillingAccount.offer_id).where(
+        BillingAccount.user_id == user.id, BillingOffer.code == "commercial-rub-v1", BillingAccount.billing_mode == "manual")) is not None
+    items = [ReferralInviteHistoryItem(**_referral_invite_summary(db, row, now=point).model_dump(),
+        outcome=own_invite_outcome(db, owner_id=user.id, invite=row, now=point, owner_commercial=owner_commercial))
+        for row in rows[:limit]]
+    return ReferralInviteHistoryPage(items=items, next_offset=offset + limit if len(rows) > limit else None)
 
 
 @router.post(
