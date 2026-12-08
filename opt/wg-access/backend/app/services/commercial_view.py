@@ -206,12 +206,18 @@ def renewal_boundary(row, account):
 
 
 def mail_evidence(db, *, account, limit=200):
-    rows=list(db.scalars(select(PersonalMailOutbox).where(PersonalMailOutbox.user_id==account.user_id)
-        .order_by(PersonalMailOutbox.created_at.desc(),PersonalMailOutbox.id.desc()).limit(limit+1)))
+    return user_mail_evidence(db, user_id=account.user_id, account=account, limit=limit)
+
+
+def user_mail_evidence(db, *, user_id, account=None, limit=200, offset=0):
+    if account is not None and account.user_id != user_id:
+        raise ValueError("mail evidence account/user mismatch")
+    rows=list(db.scalars(select(PersonalMailOutbox).where(PersonalMailOutbox.user_id==user_id)
+        .order_by(PersonalMailOutbox.created_at.desc(),PersonalMailOutbox.id.desc()).offset(offset).limit(limit+1)))
     result=[]
     for row in rows[:limit]:
         gid=None
-        if row.kind=="referral_reward":
+        if account is not None and row.kind=="referral_reward":
             try:
                 candidate=UUID(row.context_json["grant_id"])
                 grant=db.get(ReferralMonthGrant,candidate)
@@ -222,7 +228,7 @@ def mail_evidence(db, *, account, limit=200):
                 pass
         result.append(PersonalMailEvidence(kind=row.kind,state=row.state,attempt_count=row.attempt_count,
             created_at=row.created_at,claimed_at=row.claimed_at,completed_at=row.completed_at,error_code=row.error_code,
-            grant_id=gid,boundary_at=renewal_boundary(row,account)))
+            grant_id=gid,boundary_at=renewal_boundary(row,account) if account is not None else None))
     return result,len(rows)>limit
 
 

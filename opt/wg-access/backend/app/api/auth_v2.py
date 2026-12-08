@@ -4479,48 +4479,47 @@ def admin_list_users(
         stmt = stmt.order_by(sort_column.desc().nulls_last(), User.id.desc())
 
     users = db.execute(stmt.offset(bounded_offset).limit(bounded_limit)).scalars().all()
-    result: list[AdminUserSummary] = []
-    for user in users:
-        profiles = db.execute(
-            select(ConnectionProfile)
-            .where(ConnectionProfile.user_id == user.id)
-            .order_by(ConnectionProfile.created_at.asc())
-        ).scalars().all()
-        registration = db.execute(
-            select(InviteRedemption, Invite)
-            .join(Invite, Invite.id == InviteRedemption.invite_id)
-            .where(InviteRedemption.user_id == user.id)
-            .order_by(InviteRedemption.redeemed_at.asc(), InviteRedemption.id.asc())
-            .limit(1)
-        ).first()
-        redemption = registration[0] if registration else None
-        invite = registration[1] if registration else None
-        result.append(
-            AdminUserSummary(
-                personal_mail_counts=personal_mail_counts(db, user_id=user.id),
-                user_id=user.id,
-                email=user.email,
-                display_name=user.display_name,
-                admin_note=user.admin_note,
-                referrals_enabled=bool(user.referrals_enabled),
-                referral_limit=int(user.referral_limit),
-                email_verified_at=user.email_verified_at,
-                created_at=user.created_at,
-                deletion_requested_at=user.deletion_requested_at,
-                registration_invite_id=invite.id if invite else None,
-                invite_issued_at=invite.created_at if invite else None,
-                invite_redeemed_at=redemption.redeemed_at if redemption else None,
-                invited_by_kind=invite.created_by_kind if invite else None,
-                invited_by_origin=_admin_invited_by_origin(invite),
-                invited_by_user_id=invite.created_by_user_id if invite else None,
-                invited_by_label=invite.created_by_label if invite else None,
-                invited_by_campaign_id=invite.bulk_campaign_id if invite else None,
-                grants=_admin_grant_summaries(db, user=user),
-                configurations=_configuration_summaries(db, user=user),
-                profiles=[_profile_summary(profile) for profile in profiles],
-            )
-        )
-    return result
+    return [_admin_user_summary(db, user=user) for user in users]
+
+
+def _admin_user_summary(db: Session, *, user: User, include_disabled: bool = False) -> AdminUserSummary:
+    profiles = db.execute(
+        select(ConnectionProfile)
+        .where(ConnectionProfile.user_id == user.id)
+        .order_by(ConnectionProfile.created_at.asc())
+    ).scalars().all()
+    registration = db.execute(
+        select(InviteRedemption, Invite)
+        .join(Invite, Invite.id == InviteRedemption.invite_id)
+        .where(InviteRedemption.user_id == user.id)
+        .order_by(InviteRedemption.redeemed_at.asc(), InviteRedemption.id.asc())
+        .limit(1)
+    ).first()
+    redemption = registration[0] if registration else None
+    invite = registration[1] if registration else None
+    return AdminUserSummary(
+        personal_mail_counts=personal_mail_counts(db, user_id=user.id),
+        user_id=user.id,
+        email=user.email,
+        display_name=user.display_name,
+        admin_note=user.admin_note,
+        referrals_enabled=bool(user.referrals_enabled),
+        referral_limit=int(user.referral_limit),
+        email_verified_at=user.email_verified_at,
+        created_at=user.created_at,
+        deletion_requested_at=user.deletion_requested_at,
+        registration_invite_id=invite.id if invite else None,
+        invite_issued_at=invite.created_at if invite else None,
+        invite_redeemed_at=redemption.redeemed_at if redemption else None,
+        invited_by_kind=invite.created_by_kind if invite else None,
+        invited_by_origin=_admin_invited_by_origin(invite),
+        invited_by_user_id=invite.created_by_user_id if invite else None,
+        invited_by_label=invite.created_by_label if invite else None,
+        invited_by_campaign_id=invite.bulk_campaign_id if invite else None,
+        grants=_admin_grant_summaries(db, user=user),
+        configurations=_configuration_summaries(db, user=user, include_disabled=include_disabled),
+        profiles=[_profile_summary(profile) for profile in profiles],
+    )
 
 
 @router.patch(
