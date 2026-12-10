@@ -29,6 +29,7 @@ from app.services.domain_v2 import (
 
 COMMERCIAL_OFFER_CODE = "commercial-rub-v1"
 TRUSTED_PILOT_PLAN_CODE = "trusted-pilot"
+USER_REFERRAL_TRIAL_QUANTITY = 2
 
 
 class CommercialError(RuntimeError):
@@ -229,6 +230,14 @@ def referral_capability(
     )
 
 
+def user_referral_trial_quantity_is_valid(offer: BillingOffer, quantity: int) -> bool:
+    # Quantity is frozen on the Invite. Reissued legacy links keep one slot.
+    return (
+        quantity in (1, USER_REFERRAL_TRIAL_QUANTITY)
+        and int(offer.base_slot_quantity) <= quantity <= int(offer.max_slot_quantity)
+    )
+
+
 def commercial_invite_is_effective(
     db: Session,
     *,
@@ -256,7 +265,7 @@ def commercial_invite_is_effective(
             and int(invite.max_uses) == 1
         )
     if invite.created_by_kind == "user":
-        if quantity != base_quantity:
+        if not user_referral_trial_quantity_is_valid(offer, quantity):
             return False
         if invite.created_by_user_id is None:
             return False
@@ -319,7 +328,7 @@ def create_commercial_trial_registration(
         if not (int(offer.base_slot_quantity) <= trial_quantity <= int(offer.max_slot_quantity)):
             raise CommercialRegistrationRejected("commercial campaign trial quantity is invalid")
     elif invite.created_by_kind == "user":
-        if trial_quantity != int(offer.base_slot_quantity):
+        if not user_referral_trial_quantity_is_valid(offer, trial_quantity):
             raise CommercialRegistrationRejected("commercial referral trial quantity drift")
     elif invite.created_by_kind == "admin":
         if not (int(offer.base_slot_quantity) <= trial_quantity <= int(offer.max_slot_quantity)):
