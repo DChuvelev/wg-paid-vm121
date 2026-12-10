@@ -2584,7 +2584,6 @@ def account_referral_create(
             intended_email=None,
             ttl_seconds=settings.auth_invite_ttl_seconds,
             plan_id=eligibility.offer.plan_id,
-            wireguard_profile_limit=eligibility.offer.base_slot_quantity,
             created_by_kind="user",
             created_by_user_id=user.id,
             request_id=req,

@@ -26,6 +26,8 @@ from app.services.commercial_transaction import lock_commercial_lifecycle
 from app.services.referral_ledger import mark_eligible_invite, attach_original_registration
 from app.services.commercial import (
     active_referral_invite_count,
+    USER_REFERRAL_TRIAL_QUANTITY,
+    user_referral_trial_quantity_is_valid,
     CommercialRegistrationRejected,
     ReferralNotEligible,
     active_offer_for_plan,
@@ -222,9 +224,11 @@ def issue_invite(
             raise AuthV2Error("user commercial offer mismatch")
         if int(plan.default_wireguard_limit) != int(offer.base_slot_quantity) or int(plan.default_amneziawg_limit) != int(offer.base_slot_quantity):
             raise AuthV2Error("commercial plan configuration limit drift")
-        if wireguard_profile_limit is not None and int(wireguard_profile_limit) != int(offer.base_slot_quantity):
+        wg_limit = USER_REFERRAL_TRIAL_QUANTITY
+        if not user_referral_trial_quantity_is_valid(offer, wg_limit):
+            raise AuthV2Error("commercial referral configuration limit is outside the active offer")
+        if wireguard_profile_limit is not None and int(wireguard_profile_limit) != wg_limit:
             raise AuthV2Error("commercial referral configuration limit is fixed")
-        wg_limit = int(offer.base_slot_quantity)
         active_count = active_referral_invite_count(db, user_id=issuer.id, now=now)
         referral_limit = int(eligibility.owner.referral_limit)
         if referral_limit < 0:
